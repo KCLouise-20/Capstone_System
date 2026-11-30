@@ -14,6 +14,9 @@ import type {
   DepartmentFacultyRequest,
   DepartmentHeadData,
   DepartmentSupplyAnalytics,
+  OverallSupplyAnalytics,
+  OverallSupplyAnalyticsPeriod,
+  OverallDepartmentSupplyMetric,
   DepartmentAnalyticsStatus,
   DeliveryItemLine,
   DeliveryRecord,
@@ -1363,6 +1366,7 @@ export async function getDepartmentHeadData(): Promise<DepartmentHeadData> {
 type DepartmentAnalyticsRequestRow = {
   release_id: number;
   ris_number: string;
+  department: string | null;
   created_at: string;
   status: string;
   release_items: {
@@ -1592,7 +1596,7 @@ export async function getDepartmentSupplyAnalytics(): Promise<DepartmentSupplyAn
   for (let offset = 0; ; offset += pageSize) {
     const { data, error } = await supabase
       .from("releases")
-      .select("release_id, ris_number, created_at, status, release_items(release_item_id, item_id, quantity, items(item_name, unit))")
+      .select("release_id, ris_number, department, created_at, status, release_items(release_item_id, item_id, quantity, items(item_name, unit))")
       .eq("department", profile.department)
       .like("ris_number", "REQ-%")
       .neq("status", "draft")
@@ -1671,6 +1675,178 @@ export async function getDepartmentSupplyAnalytics(): Promise<DepartmentSupplyAn
     weekly: buildDepartmentSupplyAnalyticsPeriod("weekly", requests, activeSourceIds, distributedBySourceLine),
     monthly: buildDepartmentSupplyAnalyticsPeriod("monthly", requests, activeSourceIds, distributedBySourceLine),
     yearly: buildDepartmentSupplyAnalyticsPeriod("yearly", requests, activeSourceIds, distributedBySourceLine),
+  };
+}
+
+
+/**
+ * Cross-department supply analytics for Admin and Supply Officer.
+ *
+ * Uses original faculty REQ-* records as demand (not the consolidated
+ * department RIS, which would double-count the same demand) and the
+ * department distribution ledger as the fulfillment measure. This data
+ * represents recorded distribution, not confirmed end-user consumption.
+ */
+export async function getOverallSupplyAnalytics(): Promise<OverallSupplyAnalytics> {
+  const emptyRequests: DepartmentAnalyticsRequestRow[] = [];
+  const emptySources = new Set<number>();
+  const emptyDistributions = new Map<number, number>();
+  const emptyPeriod = (period: "weekly" | "monthly" | "yearly"): OverallSupplyAnalyticsPeriod => ({
+    ...buildDepartmentSupplyAnalyticsPeriod(period, emptyRequests, emptySources, emptyDistributions),
+    departments: [],
+  });
+  const empty = (): OverallSupplyAnalytics => ({
+    available: false,
+    weekly: emptyPeriod("weekly"),
+    monthly: emptyPeriod("monthly"),
+    yearly: emptyPeriod("yearly"),
+  });
+
+  const profile = await getCurrentUserProfile();
+  if (!profile || !(profile.role === "Admin" || profile.role === "Supply Officer")) return empty();
+
+  const supabase = await createClient();
+  const today = phCalendarDate(new Date());
+  const yearlyBuckets = buildDepartmentAnalyticsBuckets("yearly", today);
+  const earliest = yearlyBuckets[0]?.start ?? new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
+  // Convert Philippine midnight to UTC for timestamp-with-time-zone columns.
+  const createdAtFrom = new Date(earliest.getTime() - 8 * 60 * 60 * 1000).toISOString();
+  const pageSize = 1000;
+
+  const { data: departmentRows, error: departmentError } = await supabase
+    .from("departments")
+    .select("dept_name")
+    .order("dept_name")
+    .returns<{ dept_name: string }[]>();
+  if (departmentError) return empty();
+
+  const requests: DepartmentAnalyticsRequestRow[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from("releases")
+      .select("release_id, ris_number, department, created_at, status, release_items(release_item_id, item_id, quantity, items(item_name, unit))")
+      .like("ris_number", "REQ-%")
+      .neq("status", "draft")
+      .gte("created_at", createdAtFrom)
+      .order("created_at", { ascending: true })
+      .range(offset, offset + pageSize - 1)
+      .returns<DepartmentAnalyticsRequestRow[]>();
+
+    if (error) return empty();
+    const batch = data ?? [];
+    requests.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+
+  const parentRows: { id: number }[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from("department_consolidated_requests")
+      .select("id")
+      .gte("created_at", createdAtFrom)
+      .order("created_at", { ascending: true })
+      .range(offset, offset + pageSize - 1)
+      .returns<{ id: number }[]>();
+
+    if (error) return empty();
+    const batch = data ?? [];
+    parentRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+
+  const parentIds = parentRows.map((row) => row.id);
+  const activeSourceIds = new Set<number>();
+  const distributedBySourceLine = new Map<number, number>();
+
+  // Chunk parent IDs to keep PostgREST URL/query sizes reasonable on
+  // campuses with a large multi-year request history.
+  const idChunks: number[][] = [];
+  for (let index = 0; index < parentIds.length; index += 400) {
+    idChunks.push(parentIds.slice(index, index + 400));
+  }
+
+  for (const ids of idChunks) {
+    const sourceRows: { source_release_id: number | null; is_active: boolean }[] = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase
+        .from("department_request_sources")
+        .select("source_release_id, is_active")
+        .in("consolidated_request_id", ids)
+        .range(offset, offset + pageSize - 1)
+        .returns<{ source_release_id: number | null; is_active: boolean }[]>();
+
+      if (error) return empty();
+      const batch = data ?? [];
+      sourceRows.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    for (const source of sourceRows) {
+      if (source.is_active && source.source_release_id !== null) activeSourceIds.add(source.source_release_id);
+    }
+
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase
+        .from("department_distributions")
+        .select("source_release_item_id, quantity")
+        .in("consolidated_request_id", ids)
+        .range(offset, offset + pageSize - 1)
+        .returns<{ source_release_item_id: number; quantity: number }[]>();
+
+      if (error) return empty();
+      const batch = data ?? [];
+      for (const distribution of batch) {
+        distributedBySourceLine.set(
+          distribution.source_release_item_id,
+          (distributedBySourceLine.get(distribution.source_release_item_id) ?? 0) + Number(distribution.quantity),
+        );
+      }
+      if (batch.length < pageSize) break;
+    }
+  }
+
+  const departmentNames = new Set<string>(
+    (departmentRows ?? []).map((row) => row.dept_name.trim()).filter(Boolean),
+  );
+  for (const request of requests) {
+    departmentNames.add(request.department?.trim() || "Unassigned");
+  }
+
+  const buildOverallPeriod = (
+    period: "weekly" | "monthly" | "yearly",
+  ): OverallSupplyAnalyticsPeriod => {
+    const overall = buildDepartmentSupplyAnalyticsPeriod(
+      period,
+      requests,
+      activeSourceIds,
+      distributedBySourceLine,
+    );
+
+    const departments: OverallDepartmentSupplyMetric[] = Array.from(departmentNames)
+      .map((department) => {
+        const departmentRequests = requests.filter(
+          (request) => (request.department?.trim() || "Unassigned") === department,
+        );
+        const metrics = buildDepartmentSupplyAnalyticsPeriod(
+          period,
+          departmentRequests,
+          activeSourceIds,
+          distributedBySourceLine,
+        );
+        return { department, ...metrics };
+      })
+      .sort((a, b) =>
+        b.totalRequests - a.totalRequests ||
+        a.department.localeCompare(b.department),
+      );
+
+    return { ...overall, departments };
+  };
+
+  return {
+    available: true,
+    weekly: buildOverallPeriod("weekly"),
+    monthly: buildOverallPeriod("monthly"),
+    yearly: buildOverallPeriod("yearly"),
   };
 }
 

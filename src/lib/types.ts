@@ -203,6 +203,23 @@ export interface DepartmentSupplyAnalytics {
   yearly: DepartmentSupplyAnalyticsPeriod;
 }
 
+/** Cross-department comparison for the Supply Officer/Admin Analytics page. */
+export interface OverallDepartmentSupplyMetric extends DepartmentSupplyAnalyticsPeriod {
+  department: string;
+}
+
+/** Overall figures plus the same figures broken down by department. */
+export interface OverallSupplyAnalyticsPeriod extends DepartmentSupplyAnalyticsPeriod {
+  departments: OverallDepartmentSupplyMetric[];
+}
+
+export interface OverallSupplyAnalytics {
+  available: boolean;
+  weekly: OverallSupplyAnalyticsPeriod;
+  monthly: OverallSupplyAnalyticsPeriod;
+  yearly: OverallSupplyAnalyticsPeriod;
+}
+
 export type AnnualSupplyCycleStatus =
   | "draft"
   | "open"

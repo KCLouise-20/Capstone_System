@@ -47,6 +47,12 @@ function buildMainNav(role: string | null, permissions: Record<string, boolean>)
   const nav: NavEntry[] = [
     { href: "/dashboard", label: "Dashboard", icon: LayoutGrid },
   ];
+  // Cross-department analytics is an institutional view for the Admin and
+  // Supply Officer; Department Heads keep their own department-only
+  // analytics on the Dashboard.
+  if (role === "Admin" || role === "Supply Officer") {
+    nav.push({ href: "/analytics", label: "Analytics", icon: BarChart3 });
+  }
   if (role === "Faculty / Staff" || role === "Faculty" || role === "Staff") {
     nav.push({ href: "/annual-supply-planning", label: "Annual Supply Planning", icon: CalendarDays });
   }
