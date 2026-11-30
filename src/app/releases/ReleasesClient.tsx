@@ -56,12 +56,32 @@ export function ReleasesClient({
   const [scanOpen, setScanOpen] = useState(false);
 
   const [lines, setLines] = useState<DraftLine[]>([]);
+  const [pendingCategory, setPendingCategory] = useState("All Categories");
   const [pendingItem, setPendingItem] = useState(inventoryItems[0]?.itemName ?? "");
   const [pendingQty, setPendingQty] = useState(1);
+
+  // Build the category choices from the inventory records already supplied
+  // by the server. Items are grouped by category and alphabetized within
+  // each group; no separate category table or migration is needed here.
+  const categories = Array.from(
+    new Set(inventoryItems.map((item) => item.category?.trim() || "Uncategorized")),
+  ).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+
+  const visibleItemGroups = categories
+    .filter((category) => pendingCategory === "All Categories" || category === pendingCategory)
+    .map((category) => ({
+      category,
+      items: inventoryItems
+        .filter((item) => (item.category?.trim() || "Uncategorized") === category)
+        .sort((a, b) => a.itemName.localeCompare(b.itemName, undefined, { sensitivity: "base" })),
+    }))
+    .filter((group) => group.items.length > 0);
+
+  const selectedInventoryItem = inventoryItems.find((item) => item.itemName === pendingItem);
   // Shown on the Qty field's own label so the unit is visible while
   // picking a quantity, not just after the line's been added below.
-  const pendingUnit = inventoryItems.find((i) => i.itemName === pendingItem)?.unit ?? "";
-  const pendingItemPhoto = inventoryItems.find((i) => i.itemName === pendingItem)?.imageUrl ?? null;
+  const pendingUnit = selectedInventoryItem?.unit ?? "";
+  const pendingItemPhoto = selectedInventoryItem?.imageUrl ?? null;
   const [statusFilter, setStatusFilter] = useState("All status");
   const [department, setDepartment] = useState(departmentNames[0] ?? "");
   const [scio, setScio] = useState("");
@@ -362,15 +382,49 @@ export function ReleasesClient({
           <span className="text-xs font-bold text-muted">Items to release</span>
           <div className="flex flex-wrap items-end gap-2">
             <ItemPhoto imageUrl={pendingItemPhoto} alt={pendingItem || "Selected item"} size="md" />
-            <Field label="Item" className="min-w-[160px] flex-1">
+            <Field label="Item" className="min-w-[220px] flex-[1.5_1_260px]">
               <select
                 value={pendingItem}
                 onChange={(e) => setPendingItem(e.target.value)}
                 className="input"
+                disabled={visibleItemGroups.length === 0}
               >
-                {inventoryItems.map((i) => (
-                  <option key={i.itemCode} value={i.itemName}>
-                    {i.itemName}
+                {visibleItemGroups.map((group) => (
+                  <optgroup key={group.category} label={group.category}>
+                    {group.items.map((item) => (
+                      <option key={item.itemCode} value={item.itemName}>
+                        {item.itemName}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </Field>
+            <Field label="Category" className="min-w-[150px] flex-[1_1_170px]">
+              <select
+                value={pendingCategory}
+                onChange={(e) => {
+                  const nextCategory = e.target.value;
+                  setPendingCategory(nextCategory);
+
+                  // Keep the selected item valid after changing the category.
+                  const nextItem = inventoryItems
+                    .filter((item) =>
+                      nextCategory === "All Categories" ||
+                      (item.category?.trim() || "Uncategorized") === nextCategory
+                    )
+                    .sort((a, b) =>
+                      a.itemName.localeCompare(b.itemName, undefined, { sensitivity: "base" })
+                    )[0];
+
+                  setPendingItem(nextItem?.itemName ?? "");
+                }}
+                className="input"
+              >
+                <option value="All Categories">All Categories</option>
+                {categories.map((category) => (
+                  <option key={category} value={category}>
+                    {category}
                   </option>
                 ))}
               </select>
