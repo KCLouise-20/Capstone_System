@@ -93,7 +93,7 @@ export function RequestSuppliesClient({
 
   function addLine() {
     const item = inventoryItems.find((i) => i.itemName === pendingItem);
-    if (!item || pendingQty <= 0) return;
+    if (!item || !Number.isInteger(pendingQty) || pendingQty <= 0) return;
 
     // Hard block: refuse the line outright when the running total for this
     // item would exceed stock on hand. release_items merges duplicates into
@@ -395,10 +395,15 @@ export function RequestSuppliesClient({
             </Field>
             <Field label={pendingUnit ? `Qty (${pendingUnit})` : "Qty"} className="w-24">
               <input
-                type="number"
-                min={1}
-                value={pendingQty}
-                onChange={(e) => setPendingQty(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={pendingQty || ""}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === "") setPendingQty(0);
+                  else if (/^\d+$/.test(value)) setPendingQty(Number(value));
+                }}
                 className="input"
               />
             </Field>
@@ -534,6 +539,11 @@ export function RequestSuppliesClient({
                   <span className="text-muted-2">
                     {r.date} &middot; {r.itemCount} items
                   </span>
+                  {r.status === "Consolidated" && r.consolidatedRefNo && (
+                    <span className="text-[11px] font-medium text-navy-text">
+                      Included in {r.consolidatedRefNo}
+                    </span>
+                  )}
                 </button>
                 {r.status === "Draft" && (
                   <>
@@ -598,6 +608,9 @@ export function RequestSuppliesClient({
               </DetailRow>
               <DetailRow label="Approved by" value={selected.approvedBy ?? "—"} />
               <DetailRow label="Approved on"value={selected.approvedOn ? formatPhDateTime(selected.approvedOn) : "—"} />
+              {selected.consolidatedRefNo && (
+                <DetailRow label="Consolidated into" value={selected.consolidatedRefNo} />
+              )}
               <DetailRow label="Remarks" value={selected.remarks ?? "—"} />
             </div>
           </Card>

@@ -84,7 +84,7 @@ export function ReleasesClient({
 
     function addLine() {
     const item = inventoryItems.find((i) => i.itemName === pendingItem);
-    if (!item || pendingQty <= 0) return;
+    if (!item || !Number.isInteger(pendingQty) || pendingQty <= 0) return;
 
     // Hard block, same rule as the Faculty side: never accept a line whose
     // running total exceeds stock on hand. release_items merges a repeated
@@ -239,7 +239,11 @@ export function ReleasesClient({
     });
   }
 
-  const filteredHistory = risRecords.filter(
+  const officerRisRecords = risRecords.filter(
+    (r) => !r.risNo.trim().toUpperCase().startsWith("REQ-"),
+  );
+
+  const filteredHistory = officerRisRecords.filter(
     (r) => statusFilter === "All status" || r.status === statusFilter,
   );
 
@@ -289,7 +293,7 @@ export function ReleasesClient({
   // seeing the record's real current status, requester, and items instead
   // of trusting what's printed on paper.
   function handleScanDetect(code: string): string | undefined {
-    const match = risRecords.find((r) => r.risNo === code);
+    const match = officerRisRecords.find((r) => r.risNo === code);
     if (!match) return `No RIS found for number "${code}".`;
     setScanOpen(false);
     openDocument(match, { verified: true });
@@ -373,10 +377,15 @@ export function ReleasesClient({
             </Field>
             <Field label={pendingUnit ? `Qty (${pendingUnit})` : "Qty"} className="w-24">
               <input
-                type="number"
-                min={1}
-                value={pendingQty}
-                onChange={(e) => setPendingQty(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={pendingQty || ""}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === "") setPendingQty(0);
+                  else if (/^\d+$/.test(value)) setPendingQty(Number(value));
+                }}
                 className="input"
               />
             </Field>
@@ -535,6 +544,11 @@ export function ReleasesClient({
                   <span className="font-semibold underline decoration-border-soft underline-offset-2">
                     {r.risNo}
                   </span>
+                  {r.isDepartmentConsolidated && (
+                    <span className="mt-0.5 w-fit rounded-full border border-navy-border bg-navy-bg px-2 py-0.5 text-[10px] font-bold text-navy-text">
+                      Department Consolidated
+                    </span>
+                  )}
                   <span className="text-muted-2">
                     {r.department} &middot; {r.date} &middot; {r.items.length} item{r.items.length === 1 ? "" : "s"}
                   </span>

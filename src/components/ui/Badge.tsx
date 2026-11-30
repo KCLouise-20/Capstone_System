@@ -48,10 +48,11 @@ export function stockStatusTone(status: "OK" | "Low" | "Critical"): BadgeTone {
 }
 
 export function requestStatusTone(
-  status: "Draft" | "Pending" | "Approved" | "Rejected" | "Released",
+  status: "Draft" | "Pending" | "Approved" | "Rejected" | "Released" | "Consolidated",
 ): BadgeTone {
   if (status === "Draft") return "neutral";
   if (status === "Pending") return "low";
+  if (status === "Consolidated") return "navy";
   if (status === "Approved" || status === "Released") return "ok";
   return "critical";
 }
@@ -68,6 +69,7 @@ export function accountStatusTone(status: "Active" | "Inactive"): BadgeTone {
 export function roleTone(role: string): BadgeTone {
   if (role === "Admin") return "navy";
   if (role === "Supply Officer") return "gold";
+  if (role === "Department Head") return "navy";
   return "neutral";
 }
 

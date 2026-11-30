@@ -19,7 +19,8 @@ import { randomUUID } from "node:crypto";
 import { createClient as createServiceRoleClient } from "@supabase/supabase-js";
 import type { PostgrestError } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/server";
-import type { AccountStatus, UserRole } from "@/lib/types";
+import { todayPh } from "@/lib/datetime";
+import type { AccountStatus, UserRole, AnnualSupplyNeedInput, AnnualSupplyCycleStatus } from "@/lib/types";
 import type { SystemSettings } from "./queries";
 
 
@@ -310,6 +311,7 @@ export interface DeliveryLineInput {
   itemName: string;
   qty: number;
   unitCost: number;
+  annualPlanItemId?: number | null;
 }
 
 export interface RecordDeliveryInput {
@@ -339,6 +341,15 @@ export async function recordDelivery(input: RecordDeliveryInput): Promise<Mutati
   const supplier = input.supplier.trim();
   if (!refNo || !supplier || input.items.length === 0) {
     return { error: "Supplier, reference number, and at least one delivery item are required." };
+  }
+  if (input.items.some((line) => !Number.isInteger(line.qty) || line.qty <= 0)) {
+    return { error: "Delivery quantities must be whole numbers greater than zero." };
+  }
+  if (input.items.some((line) => !Number.isFinite(line.unitCost) || line.unitCost <= 0)) {
+    return { error: "Every delivery item must have a unit cost greater than ₱0.00. Zero or blank prices are not allowed." };
+  }
+  if (input.items.some((line) => line.annualPlanItemId != null && (!Number.isInteger(line.annualPlanItemId) || line.annualPlanItemId <= 0))) {
+    return { error: "An invalid annual supply plan line was selected." };
   }
 
   const supabase = await createClient();
@@ -388,6 +399,7 @@ export async function recordDelivery(input: RecordDeliveryInput): Promise<Mutati
     item_id: itemIds.get(line.itemName)?.id,
     quantity: line.qty,
     unit_cost: line.unitCost,
+    annual_supply_plan_item_id: line.annualPlanItemId ?? null,
   }));
 
   if (lineRows.some((row) => !row.item_id)) {
@@ -397,7 +409,7 @@ export async function recordDelivery(input: RecordDeliveryInput): Promise<Mutati
 
   const { error: itemsError } = await supabase
     .from("delivery_items")
-    .insert(lineRows as { delivery_id: number; item_id: number; quantity: number; unit_cost: number }[]);
+    .insert(lineRows as { delivery_id: number; item_id: number; quantity: number; unit_cost: number; annual_supply_plan_item_id: number | null }[]);
 
   if (itemsError) {
     await supabase.from("deliveries").delete().eq("delivery_id", delivery.delivery_id);
@@ -498,6 +510,9 @@ async function insertReleaseRequest(
 ): Promise<MutationResult<{ refNo: string }>> {
   if (status === "pending" && input.items.length === 0) {
     return { error: "Add at least one item before submitting." };
+  }
+  if (input.items.some((line) => !Number.isInteger(line.qty) || line.qty <= 0)) {
+    return { error: "Requested quantities must be whole numbers greater than zero." };
   }
 
   const supabase = await createClient();
@@ -662,6 +677,9 @@ export async function submitDraftRequest(risNumber: string): Promise<MutationRes
  */
 export async function deleteRelease(risNumber: string): Promise<MutationResult> {
   const supabase = await createClient();
+  if (await isDepartmentConsolidatedSource(supabase, risNumber)) {
+    return { error: "This request is already included in a consolidated department request and can no longer be deleted." };
+  }
   const { data, error } = await supabase.from("releases").delete().eq("ris_number", risNumber).select("ris_number");
 
   if (error) return { error: friendlyMutationError(error) };
@@ -681,8 +699,41 @@ export async function deleteRelease(risNumber: string): Promise<MutationResult> 
 const ALREADY_ACTED_ON_ERROR =
   "This request was already acted on by someone else — refresh and try again.";
 
+/** Original faculty requests cannot be acted on or deleted after they have
+ * been attached to a consolidated department request. The SQL migration
+ * also enforces this with a trigger; this check provides a readable UI
+ * error before the write is attempted. */
+async function isDepartmentConsolidatedSource(
+  supabase: ServerSupabaseClient,
+  risNumber: string,
+): Promise<boolean> {
+  const { data: release } = await supabase
+    .from("releases")
+    .select("release_id")
+    .eq("ris_number", risNumber)
+    .maybeSingle<{ release_id: number }>();
+  if (!release) return false;
+
+  const { data: link } = await supabase
+    .from("department_request_sources")
+    .select("id")
+    .eq("source_release_id", release.release_id)
+    .eq("is_active", true)
+    .maybeSingle<{ id: number }>();
+  return !!link;
+}
+
 export async function approveRelease(risNumber: string): Promise<MutationResult> {
+  if (risNumber.trim().toUpperCase().startsWith("REQ-")) {
+  return {
+    error:
+      "Faculty requests must be consolidated by the Department Head before Supply Officer processing.",
+  };
+}
   const supabase = await createClient();
+  if (await isDepartmentConsolidatedSource(supabase, risNumber)) {
+    return { error: "This faculty request has already been consolidated. Process the consolidated department request instead." };
+  }
   const {
     data: { user },
   } = await supabase.auth.getUser();
@@ -738,7 +789,16 @@ export async function approveRelease(risNumber: string): Promise<MutationResult>
  * the trigger reverses the earlier stock deduction automatically.
  */
 export async function rejectRelease(risNumber: string, remarks?: string): Promise<MutationResult> {
+  if (risNumber.trim().toUpperCase().startsWith("REQ-")) {
+  return {
+    error:
+      "Faculty requests must be consolidated by the Department Head before Supply Officer processing.",
+  };
+}
   const supabase = await createClient();
+  if (await isDepartmentConsolidatedSource(supabase, risNumber)) {
+    return { error: "This faculty request has already been consolidated. Process the consolidated department request instead." };
+  }
   const { data, error } = await supabase
     .from("releases")
     .update({
@@ -762,7 +822,16 @@ export async function rejectRelease(risNumber: string, remarks?: string): Promis
 /** Mark released. Same 23514 handling as approveRelease — relevant when a pending row is released directly without a separate approval step. */
 /** Mark released. Same 23514 handling as approveRelease — relevant when a pending row is released directly without a separate approval step. */
 export async function markReleaseReleased(risNumber: string): Promise<MutationResult> {
+if (risNumber.trim().toUpperCase().startsWith("REQ-")) {
+  return {
+    error:
+      "Faculty requests must be consolidated by the Department Head before Supply Officer processing.",
+  };
+}
   const supabase = await createClient();
+  if (await isDepartmentConsolidatedSource(supabase, risNumber)) {
+    return { error: "This faculty request has already been consolidated. Process the consolidated department request instead." };
+  }
   const {
     data: { user },
   } = await supabase.auth.getUser();
@@ -796,6 +865,75 @@ export async function markReleaseReleased(risNumber: string): Promise<MutationRe
 
   if (error) return { error: friendlyMutationError(error) };
   if (!data || data.length === 0) return { error: ALREADY_ACTED_ON_ERROR };
+  return {};
+}
+
+
+// ---------------------------------------------------------------------
+// Department Head — consolidated requests and faculty distribution
+// ---------------------------------------------------------------------
+
+/**
+ * Creates one official pending RIS from several pending faculty requests.
+ * The SECURITY DEFINER RPC validates the caller's department and role,
+ * aggregates matching item IDs, inserts the RIS, and links every source
+ * request in one database transaction.
+ */
+export async function createDepartmentConsolidatedRequest(
+  sourceReleaseIds: number[],
+  dateNeeded: string,
+  purpose: string,
+): Promise<MutationResult<{ consolidatedRequestId: number; refNo: string }>> {
+  const uniqueIds = Array.from(new Set(sourceReleaseIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (uniqueIds.length === 0) return { error: "Select at least one faculty request to consolidate." };
+  if (!dateNeeded) return { error: "Choose the date needed." };
+
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("create_department_consolidated_request", {
+    p_source_release_ids: uniqueIds,
+    p_release_date: dateNeeded,
+    p_purpose: purpose.trim() || null,
+  });
+
+  if (error) return { error: friendlyMutationError(error) };
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row?.consolidated_request_id || !row?.ris_number) {
+    return { error: "The consolidated request was not returned by the database. Refresh and check the request history." };
+  }
+
+  return {
+    data: {
+      consolidatedRequestId: Number(row.consolidated_request_id),
+      refNo: String(row.ris_number),
+    },
+  };
+}
+
+/** Records a partial or complete hand-out to one faculty request line. The
+ * database RPC enforces both the faculty-request quantity and the total
+ * quantity released on the consolidated RIS. */
+export async function recordDepartmentDistribution(
+  consolidatedRequestId: number,
+  sourceReleaseItemId: number,
+  quantity: number,
+): Promise<MutationResult> {
+  if (!Number.isInteger(consolidatedRequestId) || consolidatedRequestId <= 0) {
+    return { error: "Invalid consolidated request." };
+  }
+  if (!Number.isInteger(sourceReleaseItemId) || sourceReleaseItemId <= 0) {
+    return { error: "Invalid faculty request item." };
+  }
+  if (!Number.isInteger(quantity) || quantity <= 0) {
+    return { error: "Enter a whole-number distribution quantity greater than zero." };
+  }
+
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("record_department_distribution", {
+    p_consolidated_request_id: consolidatedRequestId,
+    p_source_release_item_id: sourceReleaseItemId,
+    p_quantity: quantity,
+  });
+  if (error) return { error: friendlyMutationError(error) };
   return {};
 }
 
@@ -1105,6 +1243,8 @@ const PERMISSION_KEYS = [
   "System settings",
   "View system logs",
   "Approve requests",
+  "Manage department requests",
+  "Review annual supply plans",
 ];
 
 /** Backs "New role" on src/app/admin/roles/page.tsx. */
@@ -1324,6 +1464,292 @@ export async function logReportGeneration(
 
   if (error) return { error: friendlyMutationError(error) };
   return {};
+}
+
+// ---------------------------------------------------------------------
+// Annual Supply Needs Planning
+// ---------------------------------------------------------------------
+
+export interface AnnualSupplyCycleInput {
+  academicYear: string;
+  startsOn: string;
+  endsOn: string;
+  submissionDeadline?: string;
+}
+
+async function currentRoleName(supabase: ServerSupabaseClient): Promise<string | null> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return null;
+  const { data } = await supabase
+    .from("users")
+    .select("roles(name)")
+    .eq("id", user.id)
+    .maybeSingle<{ roles: { name: string } | null }>();
+  return data?.roles?.name ?? null;
+}
+
+/** Creates a draft academic-year cycle. Only the System Administrator can open it. */
+export async function createAnnualSupplyCycle(input: AnnualSupplyCycleInput): Promise<MutationResult> {
+  const academicYear = input.academicYear.trim();
+  if (!/^\d{4}-\d{4}$/.test(academicYear)) return { error: "Use the academic-year format YYYY-YYYY." };
+  const [startYear, endYear] = academicYear.split("-").map(Number);
+  if (endYear !== startYear + 1) return { error: "The academic year must cover two consecutive calendar years." };
+  if (!input.startsOn || !input.endsOn || input.endsOn <= input.startsOn) {
+    return { error: "Enter a valid start date and an end date after the start date." };
+  }
+  if (input.submissionDeadline && (input.submissionDeadline < input.startsOn || input.submissionDeadline > input.endsOn)) {
+    return { error: "The submission deadline must fall within the academic-year dates." };
+  }
+
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user || (await currentRoleName(supabase)) !== "Admin") return { error: "Only the System Administrator can create an academic-year cycle." };
+
+  const { error } = await supabase.from("annual_supply_cycles").insert({
+    academic_year: academicYear,
+    starts_on: input.startsOn,
+    ends_on: input.endsOn,
+    submission_deadline: input.submissionDeadline || null,
+    status: "draft",
+    created_by: user.id,
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return {};
+}
+
+/** Advances an academic-year cycle one stage at a time; never rewrites or deletes prior-year records. */
+export async function advanceAnnualSupplyCycle(
+  cycleId: number,
+  nextStatus: AnnualSupplyCycleStatus,
+): Promise<MutationResult> {
+  if (!Number.isInteger(cycleId) || cycleId <= 0) return { error: "Invalid academic-year cycle." };
+  const transitions: Record<AnnualSupplyCycleStatus, AnnualSupplyCycleStatus | null> = {
+    draft: "open",
+    open: "department_review",
+    department_review: "supply_review",
+    supply_review: "finalized",
+    finalized: "closed",
+    closed: null,
+  };
+  const supabase = await createClient();
+  if ((await currentRoleName(supabase)) !== "Admin") return { error: "Only the System Administrator can change the planning stage." };
+
+  const { data: cycle } = await supabase
+    .from("annual_supply_cycles")
+    .select("status")
+    .eq("cycle_id", cycleId)
+    .maybeSingle<{ status: AnnualSupplyCycleStatus }>();
+  if (!cycle) return { error: "Academic-year cycle not found." };
+  if (transitions[cycle.status] !== nextStatus) return { error: "The planning cycle can only move to its next stage." };
+
+  if (nextStatus === "open") {
+    const { count } = await supabase
+      .from("annual_supply_cycles")
+      .select("cycle_id", { count: "exact", head: true })
+      .in("status", ["open", "department_review", "supply_review"]);
+    if ((count ?? 0) > 0) return { error: "Another academic-year planning cycle is still active. Move it to Finalized or Closed before opening a new cycle." };
+  }
+  if (nextStatus === "supply_review") {
+    const { count } = await supabase
+      .from("annual_supply_needs")
+      .select("need_id", { count: "exact", head: true })
+      .eq("cycle_id", cycleId)
+      .in("status", ["submitted", "returned", "endorsed"]);
+    if ((count ?? 0) > 0) return { error: "Resolve all submitted, returned, and endorsed requirements into departmental plans before opening Supply Office review." };
+  }
+  if (nextStatus === "finalized") {
+    const { count } = await supabase
+      .from("department_supply_plans")
+      .select("plan_id", { count: "exact", head: true })
+      .eq("cycle_id", cycleId)
+      .eq("status", "submitted");
+    if ((count ?? 0) > 0) return { error: "Every submitted departmental plan must be reviewed and finalized before closing Supply Office review." };
+  }
+
+  const { error } = await supabase
+    .from("annual_supply_cycles")
+    .update({ status: nextStatus, updated_at: new Date().toISOString() })
+    .eq("cycle_id", cycleId)
+    .eq("status", cycle.status);
+  if (error) return { error: friendlyMutationError(error) };
+  return {};
+}
+
+/** Faculty/Staff submission. Department and requester identity are always taken from the authenticated profile. */
+export async function submitAnnualSupplyNeed(input: AnnualSupplyNeedInput): Promise<MutationResult> {
+  const itemName = input.itemName.trim();
+  const specifications = input.specifications.trim();
+  const unit = input.unit.trim();
+  if (!Number.isInteger(input.cycleId) || input.cycleId <= 0) return { error: "Select an active academic-year cycle." };
+  if (!itemName || !specifications || !unit) return { error: "Item name, specifications, and unit of measure are required." };
+  if (!Number.isInteger(input.requestedQuantity) || input.requestedQuantity <= 0) return { error: "Requested quantity must be a whole number greater than zero." };
+  if (!input.intendedUse.trim() || !input.justification.trim() || !input.quantityBasis.trim() || !input.expectedUsagePeriod.trim()) {
+    return { error: "Intended use, justification, quantity basis, and expected usage period are required." };
+  }
+  if (input.priority !== "normal" && !input.priorityJustification.trim()) {
+    return { error: "Explain why this requirement is marked High or Critical priority." };
+  }
+
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { error: "You must be signed in to submit an annual supply requirement." };
+  const { data: profile } = await supabase
+    .from("users")
+    .select("department_id, roles(name)")
+    .eq("id", user.id)
+    .maybeSingle<{ department_id: number | null; roles: { name: string } | null }>();
+  if (!profile?.department_id) return { error: "Your account has no assigned department. Contact the System Administrator." };
+  if (!profile.roles || !["Faculty / Staff", "Faculty", "Staff"].includes(profile.roles.name)) {
+    return { error: "Only Faculty / Staff accounts can submit annual supply requirements." };
+  }
+
+  const { data: cycle } = await supabase
+    .from("annual_supply_cycles")
+    .select("status, submission_deadline")
+    .eq("cycle_id", input.cycleId)
+    .maybeSingle<{ status: string; submission_deadline: string | null }>();
+  if (!cycle || cycle.status !== "open") return { error: "This academic-year cycle is not accepting submissions." };
+  if (cycle.submission_deadline && cycle.submission_deadline < todayPh()) {
+    return { error: "The submission deadline for this academic year has passed." };
+  }
+
+  if (input.itemId !== null) {
+    const { data: item } = await supabase.from("items").select("item_id, item_name, unit").eq("item_id", input.itemId).maybeSingle<{ item_id: number; item_name: string; unit: string }>();
+    if (!item) return { error: "The selected inventory item could not be found." };
+    if (item.item_name !== itemName || item.unit !== unit) return { error: "The selected catalog item's name and unit must match its inventory record. Use the new-item option for a different specification or unit." };
+  }
+
+  const { error } = await supabase.from("annual_supply_needs").insert({
+    cycle_id: input.cycleId,
+    requested_by: user.id,
+    department_id: profile.department_id,
+    item_id: input.itemId,
+    item_name: itemName,
+    specifications,
+    category_name: input.categoryName.trim() || null,
+    unit,
+    requested_quantity: input.requestedQuantity,
+    intended_use: input.intendedUse.trim(),
+    justification: input.justification.trim(),
+    quantity_basis: input.quantityBasis.trim(),
+    expected_usage_period: input.expectedUsagePeriod.trim(),
+    priority: input.priority,
+    priority_justification: input.priority === "normal" ? null : input.priorityJustification.trim(),
+    status: "submitted",
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return {};
+}
+
+/** Faculty/Staff may revise only a requirement returned by their Department Head. */
+export async function reviseAnnualSupplyNeed(
+  needId: number,
+  input: AnnualSupplyNeedInput,
+): Promise<MutationResult> {
+  if (!Number.isInteger(needId) || needId <= 0) return { error: "Invalid annual supply requirement." };
+  if (!Number.isInteger(input.requestedQuantity) || input.requestedQuantity <= 0) return { error: "Requested quantity must be a whole number greater than zero." };
+  if (!input.itemName.trim() || !input.specifications.trim() || !input.unit.trim() || !input.intendedUse.trim() || !input.justification.trim() || !input.quantityBasis.trim() || !input.expectedUsagePeriod.trim()) {
+    return { error: "Complete all required fields before resubmitting." };
+  }
+  if (input.priority !== "normal" && !input.priorityJustification.trim()) return { error: "Explain the High or Critical priority." };
+
+  const supabase = await createClient();
+  if (input.itemId !== null) {
+    const { data: item } = await supabase.from("items").select("item_name, unit").eq("item_id", input.itemId).maybeSingle<{ item_name: string; unit: string }>();
+    if (!item || item.item_name !== input.itemName.trim() || item.unit !== input.unit.trim()) {
+      return { error: "The selected catalog item's name and unit must match its inventory record." };
+    }
+  }
+  const { error } = await supabase.from("annual_supply_needs").update({
+    item_id: input.itemId,
+    item_name: input.itemName.trim(),
+    specifications: input.specifications.trim(),
+    category_name: input.categoryName.trim() || null,
+    unit: input.unit.trim(),
+    requested_quantity: input.requestedQuantity,
+    intended_use: input.intendedUse.trim(),
+    justification: input.justification.trim(),
+    quantity_basis: input.quantityBasis.trim(),
+    expected_usage_period: input.expectedUsagePeriod.trim(),
+    priority: input.priority,
+    priority_justification: input.priority === "normal" ? null : input.priorityJustification.trim(),
+    status: "submitted",
+    review_remarks: null,
+    reviewed_by: null,
+    reviewed_at: null,
+    updated_at: new Date().toISOString(),
+  }).eq("need_id", needId).eq("cycle_id", input.cycleId);
+  if (error) return { error: friendlyMutationError(error) };
+  return {};
+}
+
+export async function reviewAnnualSupplyNeed(
+  needId: number,
+  decision: "return" | "endorse" | "reject",
+  remarks: string,
+): Promise<MutationResult> {
+  if (!Number.isInteger(needId) || needId <= 0) return { error: "Invalid annual supply requirement." };
+  if ((decision === "return" || decision === "reject") && !remarks.trim()) return { error: "A reason is required for this decision." };
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("annual_supply_review_need", {
+    p_need_id: needId,
+    p_decision: decision,
+    p_remarks: remarks.trim() || null,
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return {};
+}
+
+export async function createDepartmentAnnualSupplyPlan(
+  cycleId: number,
+  needIds: number[],
+  purpose: string,
+): Promise<MutationResult<{ planId: number; planRef: string }>> {
+  const uniqueIds = Array.from(new Set(needIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (!uniqueIds.length) return { error: "Select at least one endorsed requirement." };
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("annual_supply_create_department_plan", {
+    p_cycle_id: cycleId,
+    p_need_ids: uniqueIds,
+    p_purpose: purpose.trim() || null,
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row?.plan_id || !row?.plan_ref) return { error: "The annual departmental plan was not returned. Refresh and check the planning page." };
+  return { data: { planId: Number(row.plan_id), planRef: String(row.plan_ref) } };
+}
+
+export async function reviewAnnualSupplyPlanItem(
+  planItemId: number,
+  decision: "approved" | "partially_approved" | "deferred" | "not_recommended",
+  approvedQuantity: number,
+  remarks: string,
+): Promise<MutationResult> {
+  if (!Number.isInteger(planItemId) || planItemId <= 0) return { error: "Invalid annual plan item." };
+  if (!Number.isInteger(approvedQuantity) || approvedQuantity < 0) return { error: "Approved quantity must be a whole number." };
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("annual_supply_review_plan_item", {
+    p_plan_item_id: planItemId,
+    p_decision: decision,
+    p_approved_quantity: approvedQuantity,
+    p_remarks: remarks.trim() || null,
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return {};
+}
+
+export async function finalizeDepartmentAnnualSupplyPlan(
+  planId: number,
+  remarks: string,
+): Promise<MutationResult<{ outcome: string }>> {
+  if (!Number.isInteger(planId) || planId <= 0) return { error: "Invalid annual departmental plan." };
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("annual_supply_finalize_department_plan", {
+    p_plan_id: planId,
+    p_remarks: remarks.trim() || null,
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return { data: { outcome: String(data ?? "finalized") } };
 }
 
 // ---------------------------------------------------------------------

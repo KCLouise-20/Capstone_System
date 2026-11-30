@@ -1,12 +1,13 @@
 export type StockStatus = "OK" | "Low" | "Critical";
 
-export type RequestStatus = "Draft" | "Pending" | "Approved" | "Rejected" | "Released";
+export type RequestStatus = "Draft" | "Pending" | "Approved" | "Rejected" | "Released" | "Consolidated";
 
-export type UserRole = "Admin" | "Supply Officer" | "Faculty" | "Staff";
+export type UserRole = "Admin" | "Supply Officer" | "Department Head" | "Faculty" | "Staff";
 
 export type AccountStatus = "Active" | "Inactive";
 
 export interface InventoryItem {
+  itemId: number;
   itemCode: string;
   itemName: string;
   /** Brand/variant/color detail (e.g. "INPLAY COLOR BLACK") — the legacy COA Stock Card form's separate "Description" line under Item. */
@@ -85,6 +86,8 @@ export interface RisRecord {
   issuedByDesignation?: string;
   rejectedAt?: string;
   remarks?: string;
+  /** True when this RIS was created from several linked faculty requests. */
+  isDepartmentConsolidated?: boolean;
 }
 
 
@@ -106,6 +109,210 @@ export interface SupplyRequest {
   approvedByDesignation?: string;
   approvedOn?: string;
   remarks?: string;
+  /** Reference number of the consolidated request that contains this faculty request. */
+  consolidatedRefNo?: string;
+}
+
+export interface DepartmentFacultyRequest {
+  releaseId: number;
+  refNo: string;
+  date: string;
+  purpose: string;
+  requestedBy: string;
+  createdAt: string;
+  items: {
+    releaseItemId: number;
+    itemId: number;
+    itemName: string;
+    qty: number;
+    unit: string;
+  }[];
+}
+
+export interface DepartmentDistributionLine {
+  sourceReleaseItemId: number;
+  sourceRefNo: string;
+  requestedBy: string;
+  itemName: string;
+  unit: string;
+  qtyRequested: number;
+  qtyDistributed: number;
+  qtyRemaining: number;
+}
+
+export interface DepartmentConsolidatedRequest {
+  id: number;
+  risNo: string;
+  date: string;
+  status: RequestStatus;
+  purpose: string;
+  remarks?: string;
+  createdAt: string;
+  sourceCount: number;
+  sourceRequests: { refNo: string; requestedBy: string }[];
+  items: { itemName: string; qty: number; unit: string }[];
+  distributionLines: DepartmentDistributionLine[];
+}
+
+export interface DepartmentHeadData {
+  department: string | null;
+  facultyRequests: DepartmentFacultyRequest[];
+  consolidatedRequests: DepartmentConsolidatedRequest[];
+}
+
+export type DepartmentAnalyticsPeriod = "weekly" | "monthly" | "yearly";
+export type DepartmentAnalyticsMetric = "requests" | "lines";
+export type DepartmentAnalyticsStatus =
+  | "Pending"
+  | "Consolidated"
+  | "Approved"
+  | "Released"
+  | "Rejected";
+
+export interface DepartmentSupplyTrendPoint {
+  key: string;
+  label: string;
+  requestCount: number;
+  requestLineCount: number;
+  fullyDistributedLineCount: number;
+}
+
+export interface DepartmentTopRequestedItem {
+  itemId: number;
+  itemName: string;
+  unit: string;
+  requestCount: number;
+  requestedQuantity: number;
+  distributedQuantity: number;
+}
+
+export interface DepartmentSupplyAnalyticsPeriod {
+  points: DepartmentSupplyTrendPoint[];
+  totalRequests: number;
+  totalRequestLines: number;
+  fullyDistributedLines: number;
+  lineDistributionRate: number;
+  topItems: DepartmentTopRequestedItem[];
+  statusCounts: Record<DepartmentAnalyticsStatus, number>;
+}
+
+export interface DepartmentSupplyAnalytics {
+  available: boolean;
+  weekly: DepartmentSupplyAnalyticsPeriod;
+  monthly: DepartmentSupplyAnalyticsPeriod;
+  yearly: DepartmentSupplyAnalyticsPeriod;
+}
+
+export type AnnualSupplyCycleStatus =
+  | "draft"
+  | "open"
+  | "department_review"
+  | "supply_review"
+  | "finalized"
+  | "closed";
+
+export type AnnualSupplyNeedStatus =
+  | "submitted"
+  | "returned"
+  | "endorsed"
+  | "rejected"
+  | "included"
+  | "withdrawn";
+
+export type AnnualSupplyPlanItemStatus =
+  | "pending"
+  | "approved"
+  | "partially_approved"
+  | "deferred"
+  | "not_recommended";
+
+export interface AnnualSupplyCycle {
+  cycleId: number;
+  academicYear: string;
+  startsOn: string;
+  endsOn: string;
+  submissionDeadline: string | null;
+  status: AnnualSupplyCycleStatus;
+  createdAt: string;
+}
+
+export interface AnnualSupplyNeedInput {
+  cycleId: number;
+  itemId: number | null;
+  itemName: string;
+  specifications: string;
+  categoryName: string;
+  unit: string;
+  requestedQuantity: number;
+  intendedUse: string;
+  justification: string;
+  quantityBasis: string;
+  expectedUsagePeriod: string;
+  priority: "normal" | "high" | "critical";
+  priorityJustification: string;
+}
+
+export interface AnnualSupplyNeed extends AnnualSupplyNeedInput {
+  needId: number;
+  academicYear: string;
+  requestedBy: string;
+  department: string;
+  status: AnnualSupplyNeedStatus;
+  reviewRemarks: string | null;
+  supplyDecision?: AnnualSupplyPlanItemStatus;
+  approvedQuantity?: number | null;
+  supplyRemarks?: string | null;
+  createdAt: string;
+}
+
+export interface AnnualSupplyPlanItem {
+  planItemId: number;
+  itemId: number | null;
+  itemName: string;
+  specifications: string;
+  categoryName: string | null;
+  unit: string;
+  departmentRequestedQuantity: number;
+  availableStock: number;
+  estimatedUnitCost: number | null;
+  approvedQuantity: number | null;
+  receivedQuantity?: number;
+  remainingQuantity?: number | null;
+  reviewStatus: AnnualSupplyPlanItemStatus;
+  reviewRemarks: string | null;
+  sourceCount: number;
+}
+
+export interface DepartmentAnnualSupplyPlan {
+  planId: number;
+  planRef: string;
+  cycleId: number;
+  academicYear: string;
+  department: string;
+  status: "submitted" | "finalized";
+  approvalOutcome: "approved" | "partially_approved" | "not_recommended" | null;
+  purpose: string | null;
+  submittedAt: string;
+  items: AnnualSupplyPlanItem[];
+}
+
+export interface DepartmentAnnualSupplyPlanningData {
+  department: string | null;
+  cycle: AnnualSupplyCycle | null;
+  needs: AnnualSupplyNeed[];
+  plan: DepartmentAnnualSupplyPlan | null;
+}
+
+export interface AnnualSupplyDeliveryOption {
+  planItemId: number;
+  planRef: string;
+  academicYear: string;
+  department: string;
+  itemName: string;
+  unit: string;
+  approvedQuantity: number;
+  receivedQuantity: number;
+  remainingQuantity: number;
 }
 
 

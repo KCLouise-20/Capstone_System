@@ -8,13 +8,14 @@ import { Button } from "@/components/ui/Button";
 import { DeliveryDocumentPanel } from "@/components/reports/DocumentModals";
 import { ItemPhoto } from "@/components/inventory/ItemPhoto";
 import { recordDelivery } from "@/lib/supabase/mutations";
-import type { DeliveryRecord, InventoryItem } from "@/lib/types";
+import type { AnnualSupplyDeliveryOption, DeliveryRecord, InventoryItem } from "@/lib/types";
 import type { DocumentLetterhead } from "@/lib/letterhead";
 
 interface DraftLine {
   itemName: string;
   qty: number;
   unitCost: number;
+  annualPlanItemId: number | null;
 }
 
 function nextDeliveryRef(list: DeliveryRecord[]) {
@@ -29,11 +30,13 @@ export function DeliveriesClient({
   inventoryItems,
   receivedByName,
   letterhead,
+  annualPlanItems,
 }: {
   deliveries: DeliveryRecord[];
   inventoryItems: InventoryItem[];
   receivedByName: string;
   letterhead: DocumentLetterhead;
+  annualPlanItems: AnnualSupplyDeliveryOption[];
 }) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -42,11 +45,15 @@ export function DeliveriesClient({
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [pendingItem, setPendingItem] = useState(inventoryItems[0]?.itemName ?? "");
   const [pendingQty, setPendingQty] = useState(1);
-  const [pendingCost, setPendingCost] = useState(0);
+  // Keep this as text so an empty field stays empty instead of becoming 0.
+  // A delivery line cannot be added until a positive unit cost is entered.
+  const [pendingCost, setPendingCost] = useState("");
+  const [pendingPlanItemId, setPendingPlanItemId] = useState("");
   // Shown on the Qty field's own label so the unit is visible while
   // picking a quantity, not just after the line's been added below.
   const pendingUnit = inventoryItems.find((i) => i.itemName === pendingItem)?.unit ?? "";
   const pendingItemPhoto = inventoryItems.find((i) => i.itemName === pendingItem)?.imageUrl ?? null;
+  const eligibleAnnualPlanItems = annualPlanItems.filter((option) => option.itemName === pendingItem && option.remainingQuantity > 0);
   const [supplier, setSupplier] = useState("");
   const [orNumber, setOrNumber] = useState("");
   const [dateDelivered, setDateDelivered] = useState(
@@ -75,31 +82,48 @@ export function DeliveriesClient({
     setFilterCategory(next);
     const first = inventoryItems.find((i) => next === "All categories" || i.category === next);
     setPendingItem(first?.itemName ?? "");
+    setPendingPlanItemId("");
   }
 
   const total = lines.reduce((sum, l) => sum + l.qty * l.unitCost, 0);
   const refNo = nextDeliveryRef(deliveries);
 
   function addLine() {
-    if (!pendingItem || pendingQty <= 0) return;
+    if (!pendingItem) {
+      setFormError("Select an inventory item before adding a delivery line.");
+      return;
+    }
+    if (!Number.isInteger(pendingQty) || pendingQty <= 0) {
+      setFormError("Delivery quantity must be a whole number greater than zero.");
+      return;
+    }
+
+    const unitCost = Number(pendingCost);
+    if (pendingCost.trim() === "" || !Number.isFinite(unitCost) || unitCost <= 0) {
+      setFormError("Enter a unit cost greater than ₱0.00. Zero or blank prices are not allowed.");
+      return;
+    }
+
     // Merge into an existing line for the same item rather than pushing a
     // second row — delivery_items has a unique (delivery_id, item_id)
     // constraint, so two rows for one item would fail the insert outright.
-    setLines((prev) => {
-      const existingIndex = prev.findIndex((l) => l.itemName === pendingItem);
-      if (existingIndex === -1) {
-        return [...prev, { itemName: pendingItem, qty: pendingQty, unitCost: pendingCost }];
-      }
-      const next = [...prev];
-      next[existingIndex] = {
-        ...next[existingIndex],
-        qty: next[existingIndex].qty + pendingQty,
-        unitCost: pendingCost,
-      };
-      return next;
-    });
+    const selectedPlanItemId = pendingPlanItemId ? Number(pendingPlanItemId) : null;
+    const existingIndex = lines.findIndex((line) => line.itemName === pendingItem);
+    if (existingIndex >= 0 && lines[existingIndex].annualPlanItemId !== selectedPlanItemId) {
+      setFormError("This delivery already contains this inventory item linked to a different annual plan line. Record a separate delivery for the other department allocation.");
+      return;
+    }
+    if (existingIndex === -1) {
+      setLines((previous) => [...previous, { itemName: pendingItem, qty: pendingQty, unitCost, annualPlanItemId: selectedPlanItemId }]);
+    } else {
+      setLines((previous) => previous.map((line, index) => index === existingIndex
+        ? { ...line, qty: line.qty + pendingQty, unitCost }
+        : line));
+    }
     setPendingQty(1);
-    setPendingCost(0);
+    setPendingCost("");
+    setPendingPlanItemId("");
+    setFormError("");
   }
 
   function removeLine(index: number) {
@@ -109,6 +133,10 @@ export function DeliveriesClient({
   function saveDelivery() {
     if (!supplier.trim() || lines.length === 0) {
       setFormError("Supplier name and at least one delivery item are required.");
+      return;
+    }
+    if (lines.some((line) => !Number.isFinite(line.unitCost) || line.unitCost <= 0)) {
+      setFormError("Every delivery item must have a unit cost greater than ₱0.00.");
       return;
     }
 
@@ -186,7 +214,7 @@ export function DeliveriesClient({
                         <Field label="Item" className="min-w-[160px] flex-1">
               <select
                 value={pendingItem}
-                onChange={(e) => setPendingItem(e.target.value)}
+                onChange={(e) => { setPendingItem(e.target.value); setPendingPlanItemId(""); }}
                 className="input"
               >
                 {filteredItems.map((i) => (
@@ -212,21 +240,44 @@ export function DeliveriesClient({
             </Field>
             <Field label={pendingUnit ? `Qty (${pendingUnit})` : "Qty"} className="w-24">
               <input
-                type="number"
-                min={1}
-                value={pendingQty}
-                onChange={(e) => setPendingQty(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={pendingQty || ""}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === "") setPendingQty(0);
+                  else if (/^\d+$/.test(value)) setPendingQty(Number(value));
+                }}
                 className="input"
               />
             </Field>
-            <Field label="Unit cost" className="w-24">
+            <Field label="Unit cost (₱)" className="w-28">
               <input
                 type="number"
-                min={0}
+                min="0.01"
+                step="0.01"
+                required
+                inputMode="decimal"
+                placeholder="0.00"
                 value={pendingCost}
-                onChange={(e) => setPendingCost(Number(e.target.value))}
+                onChange={(e) => {
+                  setPendingCost(e.target.value);
+                  setFormError("");
+                }}
+                aria-label="Unit cost in Philippine pesos; must be greater than zero"
                 className="input"
               />
+            </Field>
+            <Field label="Annual plan link (optional)" className="min-w-[210px] flex-1">
+              <select value={pendingPlanItemId} onChange={(e) => setPendingPlanItemId(e.target.value)} className="input">
+                <option value="">General delivery / no plan link</option>
+                {eligibleAnnualPlanItems.map((option) => (
+                  <option key={option.planItemId} value={option.planItemId}>
+                    {option.planRef} · {option.department} · remaining {option.remainingQuantity} {option.unit}
+                  </option>
+                ))}
+              </select>
             </Field>
             <button
               onClick={addLine}
@@ -250,7 +301,10 @@ export function DeliveriesClient({
                 >
                   <div className="flex items-center gap-2">
                     <ItemPhoto imageUrl={invItem?.imageUrl ?? null} alt={line.itemName} size="sm" />
-                    <span className="font-medium">{line.itemName}</span>
+                    <span className="flex flex-col gap-0.5">
+                      <span className="font-medium">{line.itemName}</span>
+                      {line.annualPlanItemId && <span className="text-[10px] text-muted-2">Annual plan: {annualPlanItems.find((option) => option.planItemId === line.annualPlanItemId)?.planRef ?? "Linked plan"}</span>}
+                    </span>
                   </div>
                   <div className="flex items-center gap-4 text-muted">
                     <span>{line.qty} {unit}</span>

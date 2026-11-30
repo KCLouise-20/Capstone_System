@@ -2,7 +2,19 @@ import { createClient } from "@/lib/supabase/server";
 import { formatPhDateTime } from "@/lib/datetime";
 import type {
   AccountStatus,
+  AnnualSupplyCycle,
+  AnnualSupplyCycleStatus,
+  AnnualSupplyNeed,
+  AnnualSupplyPlanItem,
+  AnnualSupplyDeliveryOption,
+  DepartmentAnnualSupplyPlan,
+  DepartmentAnnualSupplyPlanningData,
   CategoryStock,
+  DepartmentConsolidatedRequest,
+  DepartmentFacultyRequest,
+  DepartmentHeadData,
+  DepartmentSupplyAnalytics,
+  DepartmentAnalyticsStatus,
   DeliveryItemLine,
   DeliveryRecord,
   InventoryItem,
@@ -107,6 +119,7 @@ export interface CurrentUserProfile {
   initials: string;
   role: UserRole | string;
   department: string | null;
+  departmentId: number | null;
   username: string;
   email: string;
   /** This role's actual granted permissions (from Manage Roles) — Sidebar nav is built from this, not a hardcoded per-role list, so it stays correct after an admin re-configures a role. */
@@ -123,11 +136,12 @@ export async function getCurrentUserProfile(): Promise<CurrentUserProfile | null
   const { data } = await supabase
     .from("users")
     .select(
-      "full_name, departments(dept_name), username, email, roles(name, role_permissions(permission_key, allowed))",
+      "full_name, department_id, departments(dept_name), username, email, roles(name, role_permissions(permission_key, allowed))",
     )
     .eq("id", user.id)
     .single<{
       full_name: string;
+      department_id: number | null;
       departments: { dept_name: string } | null;
       username: string;
       email: string;
@@ -145,6 +159,7 @@ export async function getCurrentUserProfile(): Promise<CurrentUserProfile | null
     initials: initialsOf(data.full_name),
     role: data.roles?.name ?? "Faculty / Staff",
     department: data.departments?.dept_name ?? null,
+    departmentId: data.department_id,
     username: data.username,
     email: data.email,
     permissions,
@@ -156,6 +171,7 @@ export async function getCurrentUserProfile(): Promise<CurrentUserProfile | null
 // ---------------------------------------------------------------------
 
 interface InventoryRow {
+  item_id: number;
   item_code: string;
   item_name: string;
   description: string | null;
@@ -172,11 +188,12 @@ export async function getInventoryItems() {
   const supabase = await createClient();
   const { data } = await supabase
     .from("items")
-    .select("item_code, item_name, description, unit, stock_quantity, unit_cost, reorder_level, image_url, categories(category_name)")
+    .select("item_id, item_code, item_name, description, unit, stock_quantity, unit_cost, reorder_level, image_url, categories(category_name)")
     .order("item_code")
     .returns<InventoryRow[]>();
 
   return (data ?? []).map((row) => ({
+    itemId: Number(row.item_id),
     itemCode: row.item_code,
     itemName: row.item_name,
     description: row.description,
@@ -209,7 +226,7 @@ export async function getInventoryItemsPage(
   const { data, count } = await supabase
     .from("items")
     .select(
-      "item_code, item_name, description, unit, stock_quantity, unit_cost, reorder_level, image_url, categories(category_name)",
+      "item_id, item_code, item_name, description, unit, stock_quantity, unit_cost, reorder_level, image_url, categories(category_name)",
       { count: "exact" },
     )
     .order("item_code")
@@ -217,6 +234,7 @@ export async function getInventoryItemsPage(
     .returns<InventoryRow[]>();
 
   const items: InventoryItem[] = (data ?? []).map((row) => ({
+    itemId: Number(row.item_id),
     itemCode: row.item_code,
     itemName: row.item_name,
     description: row.description,
@@ -328,6 +346,7 @@ export async function getStockCardLedger(itemCode: string): Promise<StockCardLed
       .from("release_items")
       .select("quantity, releases!inner(ris_number, release_date, status, department)")
       .eq("item_id", item.item_id)
+      .not("releases.ris_number", "like", "REQ-%")
       .in("releases.status", ["approved", "released"])
       .returns<
         {
@@ -625,8 +644,9 @@ export async function getPeriodSummaryReport(
     supabase
       .from("release_items")
       .select(
-        "quantity, unit_cost, items(unit_cost, categories(category_name)), releases!inner(release_date, status)",
+        "quantity, unit_cost, items(unit_cost, categories(category_name)), releases!inner(ris_number, release_date, status)",
       )
+      .not("releases.ris_number", "like", "REQ-%")
       .in("releases.status", ["approved", "released"])
       .gte("releases.release_date", from)
       .lte("releases.release_date", to)
@@ -705,6 +725,7 @@ export async function getScioReport(): Promise<{ rows: ScioReportRow[] }> {
   const { data } = await supabase
     .from("releases")
     .select("scio, release_items(quantity, unit_cost, items(item_name, unit_cost))")
+    .not("ris_number", "like", "REQ-%")
     .in("status", ["approved", "released"])
     .returns<
       {
@@ -765,6 +786,7 @@ export async function getDashboardMetrics() {
     supabase
       .from("releases")
       .select("release_id", { count: "exact", head: true })
+      .not("ris_number", "like", "REQ-%")
       .in("status", ["approved", "released"]),
   ]);
 
@@ -959,6 +981,7 @@ export async function getDeliveries(): Promise<DeliveryRecord[]> {
 // ---------------------------------------------------------------------
 
 interface ReleaseRow {
+  release_id: number;
   ris_number: string;
   department: string | null;
   release_date: string | null;
@@ -1004,17 +1027,29 @@ export async function getRisRecords(): Promise<RisRecord[]> {
     data: { user },
   } = await supabase.auth.getUser();
 
-    const { data } = await supabase
+  const [{ data }, { data: linkedSources }, { data: consolidatedRows }] = await Promise.all([
+    supabase
     .from("releases")
     .select(
-      "ris_number, department, release_date, status, scio, purpose, remarks, requested_by_name, requested_by_designation, approved_by_name, approved_by_designation, approved_at, released_at, rejected_at, released_by_name, released_by_designation, release_items(quantity, items(item_name, stock_quantity, reorder_level)), requester:requested_by(full_name, roles(name)), approver:approved_by(full_name, roles(name))",
+      "release_id, ris_number, department, release_date, status, scio, purpose, remarks, requested_by_name, requested_by_designation, approved_by_name, approved_by_designation, approved_at, released_at, rejected_at, released_by_name, released_by_designation, release_items(quantity, items(item_name, stock_quantity, reorder_level)), requester:requested_by(full_name, roles(name)), approver:approved_by(full_name, roles(name))",
     )
+    .not("ris_number", "like", "REQ-%")
     .or(`status.neq.draft${user ? `,requested_by.eq.${user.id}` : ""}`)
     .order("created_at", { ascending: false })
-    .returns<ReleaseRow[]>();
+      .returns<ReleaseRow[]>(),
+    supabase.from("department_request_sources").select("source_release_id").eq("is_active", true),
+    supabase.from("department_consolidated_requests").select("consolidated_release_id"),
+  ]);
+
+  // The original faculty requests remain intact for traceability, but are
+  // hidden from the Supply Officer's actionable RIS list once included in
+  // a consolidated request. This prevents the same quantities being
+  // approved and deducted twice.
+  const linkedSourceIds = new Set((linkedSources ?? []).map((row) => row.source_release_id));
+  const consolidatedReleaseIds = new Set((consolidatedRows ?? []).map((row) => row.consolidated_release_id));
 
 
-  return (data ?? []).map((row) => {
+  return (data ?? []).filter((row) => !linkedSourceIds.has(row.release_id)).map((row) => {
     const items: RisItemLine[] = (row.release_items ?? []).map((line) => ({
       itemName: line.items?.item_name ?? "—",
       qtyRequested: Number(line.quantity),
@@ -1043,6 +1078,7 @@ export async function getRisRecords(): Promise<RisRecord[]> {
       issuedByDesignation: row.released_by_designation ?? undefined,
       rejectedAt: row.rejected_at ?? undefined,
       remarks: row.remarks ?? undefined,
+      isDepartmentConsolidated: consolidatedReleaseIds.has(row.release_id),
 
     };
   });
@@ -1059,11 +1095,24 @@ export async function getMyRequests(): Promise<SupplyRequest[]> {
   const { data } = await supabase
     .from("releases")
     .select(
-      "ris_number, release_date, status, remarks, approved_by_name, approved_at, released_at, rejected_at, release_items(quantity, items(item_name, unit, stock_quantity)), approver:approved_by(full_name, roles(name))",
+      "release_id, ris_number, release_date, status, remarks, approved_by_name, approved_at, released_at, rejected_at, release_items(quantity, items(item_name, unit, stock_quantity)), approver:approved_by(full_name, roles(name))",
     )
     .eq("requested_by", user.id)
     .order("created_at", { ascending: false })
     .returns<ReleaseRow[]>();
+
+  const releaseIds = (data ?? []).map((row) => row.release_id);
+  const { data: sourceLinks } = releaseIds.length
+    ? await supabase
+        .from("department_request_sources")
+        .select("source_release_id, consolidated_ris_number")
+        .eq("is_active", true)
+        .in("source_release_id", releaseIds)
+        .returns<{ source_release_id: number; consolidated_ris_number: string }[]>()
+    : { data: [] as { source_release_id: number; consolidated_ris_number: string }[] };
+  const consolidatedRefBySource = new Map(
+    (sourceLinks ?? []).map((row) => [row.source_release_id, row.consolidated_ris_number]),
+  );
 
     return (data ?? []).map((row) => {
     const items: SupplyRequestItem[] = (row.release_items ?? []).map((line) => ({
@@ -1077,8 +1126,9 @@ export async function getMyRequests(): Promise<SupplyRequest[]> {
       refNo: row.ris_number,
       date: row.release_date ?? "",
       itemCount: items.length,
-      status: mapReleaseStatus(row.status),
+      status: consolidatedRefBySource.has(row.release_id) ? "Consolidated" : mapReleaseStatus(row.status),
       items,
+      consolidatedRefNo: consolidatedRefBySource.get(row.release_id),
       approvedBy: row.approver?.full_name ?? row.approved_by_name ?? undefined,
       approvedByDesignation: row.approver?.roles?.name ?? undefined,
 
@@ -1099,25 +1149,556 @@ export async function getMyRequests(): Promise<SupplyRequest[]> {
   });
 }
 
-/** Dashboard widget — excludes 'draft' rows for the same reason as getRisRecords(). */
+/**
+ * Department Head workspace. The migration's RLS policies limit the
+ * source requests and consolidation records to the signed-in user's own
+ * department; the permission check here is a second, page-level guard.
+ */
+export async function getDepartmentHeadData(): Promise<DepartmentHeadData> {
+  const empty: DepartmentHeadData = { department: null, facultyRequests: [], consolidatedRequests: [] };
+  const profile = await getCurrentUserProfile();
+  if (!profile?.permissions["Manage department requests"] || !profile.department) return empty;
+
+  const supabase = await createClient();
+  if (profile.departmentId === null) return { ...empty, department: profile.department };
+
+  const [{ data: pendingRows }, { data: parentRows }] = await Promise.all([
+    supabase
+      .from("releases")
+      .select(
+        "release_id, ris_number, release_date, purpose, created_at, requested_by_name, release_items(release_item_id, item_id, quantity, items(item_name, unit))",
+      )
+      .eq("department", profile.department)
+      .eq("status", "pending")
+      .like("ris_number", "REQ-%")
+      .order("created_at", { ascending: false })
+      .returns<{
+        release_id: number;
+        ris_number: string;
+        release_date: string | null;
+        purpose: string | null;
+        created_at: string;
+        requested_by_name: string | null;
+        release_items: {
+          release_item_id: number;
+          item_id: number;
+          quantity: number;
+          items: { item_name: string; unit: string } | null;
+        }[] | null;
+      }[]>(),
+    supabase
+      .from("department_consolidated_requests")
+      .select("id, consolidated_release_id, created_at")
+      .eq("department_id", profile.departmentId)
+      .order("created_at", { ascending: false })
+      .returns<{ id: number; consolidated_release_id: number; created_at: string }[]>(),
+  ]);
+
+  const parents = parentRows ?? [];
+  const parentIds = parents.map((row) => row.id);
+  const consolidatedReleaseIds = parents.map((row) => row.consolidated_release_id);
+
+  const { data: sourceRows } = parentIds.length
+    ? await supabase
+        .from("department_request_sources")
+        .select("consolidated_request_id, source_release_id, source_ris_number, source_requested_by_name, is_active")
+        .in("consolidated_request_id", parentIds)
+        .returns<{
+          consolidated_request_id: number;
+          source_release_id: number | null;
+          source_ris_number: string;
+          source_requested_by_name: string;
+          is_active: boolean;
+        }[]>()
+    : { data: [] as {
+        consolidated_request_id: number;
+        source_release_id: number | null;
+        source_ris_number: string;
+        source_requested_by_name: string;
+        is_active: boolean;
+      }[] };
+
+  const sources = sourceRows ?? [];
+  const sourceReleaseIds = sources
+    .map((row) => row.source_release_id)
+    .filter((releaseId): releaseId is number => releaseId !== null);
+  const activeSourceIds = new Set(
+    sources.filter((row) => row.is_active && row.source_release_id !== null).map((row) => row.source_release_id as number),
+  );
+  const allReleaseIds = [...new Set([...consolidatedReleaseIds, ...sourceReleaseIds])];
+
+  const [{ data: releaseRows }, { data: distributionRows }] = await Promise.all([
+    allReleaseIds.length
+      ? supabase
+          .from("releases")
+          .select(
+            "release_id, ris_number, release_date, status, purpose, remarks, requested_by_name, release_items(release_item_id, item_id, quantity, items(item_name, unit))",
+          )
+          .in("release_id", allReleaseIds)
+          .returns<{
+            release_id: number;
+            ris_number: string;
+            release_date: string | null;
+            status: string;
+            purpose: string | null;
+            remarks: string | null;
+            requested_by_name: string | null;
+            release_items: {
+              release_item_id: number;
+              item_id: number;
+              quantity: number;
+              items: { item_name: string; unit: string } | null;
+            }[] | null;
+          }[]>()
+      : Promise.resolve({ data: [] as {
+          release_id: number;
+          ris_number: string;
+          release_date: string | null;
+          status: string;
+          purpose: string | null;
+          remarks: string | null;
+          requested_by_name: string | null;
+          release_items: {
+            release_item_id: number;
+            item_id: number;
+            quantity: number;
+            items: { item_name: string; unit: string } | null;
+          }[] | null;
+        }[] }),
+    parentIds.length
+      ? supabase
+          .from("department_distributions")
+          .select("consolidated_request_id, source_release_item_id, quantity")
+          .in("consolidated_request_id", parentIds)
+          .returns<{ consolidated_request_id: number; source_release_item_id: number; quantity: number }[]>()
+      : Promise.resolve({ data: [] as { consolidated_request_id: number; source_release_item_id: number; quantity: number }[] }),
+  ]);
+
+  const releaseById = new Map((releaseRows ?? []).map((row) => [row.release_id, row]));
+  const distributedBySourceLine = new Map<number, number>();
+  for (const row of distributionRows ?? []) {
+    distributedBySourceLine.set(
+      row.source_release_item_id,
+      (distributedBySourceLine.get(row.source_release_item_id) ?? 0) + Number(row.quantity),
+    );
+  }
+
+  const facultyRequests: DepartmentFacultyRequest[] = (pendingRows ?? [])
+    .filter((row) => !activeSourceIds.has(row.release_id))
+    .map((row) => ({
+      releaseId: row.release_id,
+      refNo: row.ris_number,
+      date: row.release_date ?? "",
+      purpose: row.purpose ?? "",
+      requestedBy: row.requested_by_name ?? "Faculty / Staff",
+      createdAt: row.created_at,
+      items: (row.release_items ?? []).map((line) => ({
+        releaseItemId: line.release_item_id,
+        itemId: line.item_id,
+        itemName: line.items?.item_name ?? "Unknown item",
+        qty: Number(line.quantity),
+        unit: line.items?.unit ?? "",
+      })),
+    }));
+
+  const consolidatedRequests: DepartmentConsolidatedRequest[] = parents.flatMap((parent) => {
+    const release = releaseById.get(parent.consolidated_release_id);
+    if (!release) return [];
+    const requestSources = sources.filter((source) => source.consolidated_request_id === parent.id);
+    const distributionLines = requestSources.flatMap((source) => {
+      if (source.source_release_id === null) return [];
+      const sourceRelease = releaseById.get(source.source_release_id);
+      return (sourceRelease?.release_items ?? []).map((line) => {
+        const qtyRequested = Number(line.quantity);
+        const qtyDistributed = distributedBySourceLine.get(line.release_item_id) ?? 0;
+        return {
+          sourceReleaseItemId: line.release_item_id,
+          sourceRefNo: source.source_ris_number,
+          requestedBy: source.source_requested_by_name,
+          itemName: line.items?.item_name ?? "Unknown item",
+          unit: line.items?.unit ?? "",
+          qtyRequested,
+          qtyDistributed,
+          qtyRemaining: Math.max(0, qtyRequested - qtyDistributed),
+        };
+      });
+    });
+
+    return [{
+      id: parent.id,
+      risNo: release.ris_number,
+      date: release.release_date ?? "",
+      status: mapReleaseStatus(release.status),
+      purpose: release.purpose ?? "",
+      remarks: release.remarks ?? undefined,
+      createdAt: parent.created_at,
+      sourceCount: requestSources.length,
+      sourceRequests: requestSources.map((source) => ({
+        refNo: source.source_ris_number,
+        requestedBy: source.source_requested_by_name,
+      })),
+      items: (release.release_items ?? []).map((line) => ({
+        itemName: line.items?.item_name ?? "Unknown item",
+        qty: Number(line.quantity),
+        unit: line.items?.unit ?? "",
+      })),
+      distributionLines,
+    }];
+  });
+
+  return {
+    department: profile.department,
+    facultyRequests,
+    consolidatedRequests,
+  };
+}
+
+/**
+ * Department Head dashboard analytics. The source of demand is the original
+ * faculty REQ rows (not the consolidated DREQ rows), so consolidating several
+ * faculty requests never double-counts the same demand. Distribution totals
+ * come from the department_distributions ledger and are attributed back to
+ * the original request's date and item.
+ */
+type DepartmentAnalyticsRequestRow = {
+  release_id: number;
+  ris_number: string;
+  created_at: string;
+  status: string;
+  release_items: {
+    release_item_id: number;
+    item_id: number;
+    quantity: number;
+    items: { item_name: string; unit: string } | null;
+  }[] | null;
+};
+
+type DepartmentAnalyticsBucket = {
+  key: string;
+  label: string;
+  start: Date;
+};
+
+function phCalendarDate(value: Date): Date {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(value);
+  const year = Number(parts.find((part) => part.type === "year")?.value ?? 0);
+  const month = Number(parts.find((part) => part.type === "month")?.value ?? 1);
+  const day = Number(parts.find((part) => part.type === "day")?.value ?? 1);
+  // UTC is used as a timezone-neutral calendar container after extracting
+  // the Philippine calendar date above.
+  return new Date(Date.UTC(year, month - 1, day));
+}
+
+function calendarDateKey(date: Date): string {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function startOfPhWeek(date: Date): Date {
+  const start = new Date(date);
+  const daysSinceMonday = (start.getUTCDay() + 6) % 7;
+  start.setUTCDate(start.getUTCDate() - daysSinceMonday);
+  return start;
+}
+
+function buildDepartmentAnalyticsBuckets(
+  period: "weekly" | "monthly" | "yearly",
+  today: Date,
+): DepartmentAnalyticsBucket[] {
+  const count = period === "yearly" ? 5 : 12;
+  let first: Date;
+
+  if (period === "weekly") {
+    first = startOfPhWeek(today);
+    first.setUTCDate(first.getUTCDate() - (count - 1) * 7);
+  } else if (period === "monthly") {
+    first = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
+    first.setUTCMonth(first.getUTCMonth() - (count - 1));
+  } else {
+    first = new Date(Date.UTC(today.getUTCFullYear() - (count - 1), 0, 1));
+  }
+
+  return Array.from({ length: count }, (_, index) => {
+    const start = new Date(first);
+    if (period === "weekly") start.setUTCDate(start.getUTCDate() + index * 7);
+    if (period === "monthly") start.setUTCMonth(start.getUTCMonth() + index);
+    if (period === "yearly") start.setUTCFullYear(start.getUTCFullYear() + index);
+
+    const year = start.getUTCFullYear();
+    const month = start.getUTCMonth() + 1;
+    const key = period === "weekly"
+      ? calendarDateKey(start)
+      : period === "monthly"
+        ? `${year}-${String(month).padStart(2, "0")}`
+        : String(year);
+    const label = period === "weekly"
+      ? start.toLocaleDateString("en-PH", { timeZone: "UTC", month: "short", day: "numeric" })
+      : period === "monthly"
+        ? start.toLocaleDateString("en-PH", { timeZone: "UTC", month: "short" })
+        : String(year);
+    return { key, label, start };
+  });
+}
+
+function departmentAnalyticsBucketKey(
+  createdAt: string,
+  period: "weekly" | "monthly" | "yearly",
+): string {
+  const date = phCalendarDate(new Date(createdAt));
+  if (period === "weekly") return calendarDateKey(startOfPhWeek(date));
+  if (period === "monthly") {
+    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+  }
+  return String(date.getUTCFullYear());
+}
+
+function departmentRequestAnalyticsStatus(
+  status: string,
+  isConsolidated: boolean,
+): DepartmentAnalyticsStatus {
+  if (isConsolidated) return "Consolidated";
+  switch (status.toLowerCase()) {
+    case "approved": return "Approved";
+    case "released": return "Released";
+    case "rejected": return "Rejected";
+    default: return "Pending";
+  }
+}
+
+function buildDepartmentSupplyAnalyticsPeriod(
+  period: "weekly" | "monthly" | "yearly",
+  requests: DepartmentAnalyticsRequestRow[],
+  activeSourceIds: Set<number>,
+  distributedBySourceLine: Map<number, number>,
+): DepartmentSupplyAnalytics["weekly"] {
+  const buckets = buildDepartmentAnalyticsBuckets(period, phCalendarDate(new Date()));
+  const points = buckets.map((bucket) => ({
+    key: bucket.key,
+    label: bucket.label,
+    requestCount: 0,
+    requestLineCount: 0,
+    fullyDistributedLineCount: 0,
+  }));
+  const pointByKey = new Map(points.map((point) => [point.key, point]));
+  const statusCounts: Record<DepartmentAnalyticsStatus, number> = {
+    Pending: 0,
+    Consolidated: 0,
+    Approved: 0,
+    Released: 0,
+    Rejected: 0,
+  };
+  const itemTotals = new Map<number, {
+    itemId: number;
+    itemName: string;
+    unit: string;
+    requestIds: Set<number>;
+    requestedQuantity: number;
+    distributedQuantity: number;
+  }>();
+
+  for (const request of requests) {
+    const point = pointByKey.get(departmentAnalyticsBucketKey(request.created_at, period));
+    if (!point) continue;
+
+    point.requestCount += 1;
+    const consolidated = activeSourceIds.has(request.release_id);
+    statusCounts[departmentRequestAnalyticsStatus(request.status, consolidated)] += 1;
+
+    for (const line of request.release_items ?? []) {
+      const quantity = Number(line.quantity) || 0;
+      const distributed = distributedBySourceLine.get(line.release_item_id) ?? 0;
+      point.requestLineCount += 1;
+      if (quantity > 0 && distributed + 0.000001 >= quantity) {
+        point.fullyDistributedLineCount += 1;
+      }
+
+      const existing = itemTotals.get(line.item_id);
+      if (existing) {
+        existing.requestIds.add(request.release_id);
+        existing.requestedQuantity += quantity;
+        existing.distributedQuantity += distributed;
+      } else {
+        itemTotals.set(line.item_id, {
+          itemId: line.item_id,
+          itemName: line.items?.item_name ?? "Unknown item",
+          unit: line.items?.unit ?? "",
+          requestIds: new Set([request.release_id]),
+          requestedQuantity: quantity,
+          distributedQuantity: distributed,
+        });
+      }
+    }
+  }
+
+  const totalRequests = points.reduce((sum, point) => sum + point.requestCount, 0);
+  const totalRequestLines = points.reduce((sum, point) => sum + point.requestLineCount, 0);
+  const fullyDistributedLines = points.reduce((sum, point) => sum + point.fullyDistributedLineCount, 0);
+  const topItems = Array.from(itemTotals.values())
+    .map((item) => ({
+      itemId: item.itemId,
+      itemName: item.itemName,
+      unit: item.unit,
+      requestCount: item.requestIds.size,
+      requestedQuantity: item.requestedQuantity,
+      distributedQuantity: item.distributedQuantity,
+    }))
+    .sort((a, b) => b.requestedQuantity - a.requestedQuantity || b.requestCount - a.requestCount);
+
+  return {
+    points,
+    totalRequests,
+    totalRequestLines,
+    fullyDistributedLines,
+    lineDistributionRate: totalRequestLines > 0
+      ? (fullyDistributedLines / totalRequestLines) * 100
+      : 0,
+    topItems,
+    statusCounts,
+  };
+}
+
+export async function getDepartmentSupplyAnalytics(): Promise<DepartmentSupplyAnalytics> {
+  const profile = await getCurrentUserProfile();
+  const emptyRequests: DepartmentAnalyticsRequestRow[] = [];
+  const emptySources = new Set<number>();
+  const emptyDistributions = new Map<number, number>();
+  const empty = (): DepartmentSupplyAnalytics => ({
+    available: false,
+    weekly: buildDepartmentSupplyAnalyticsPeriod("weekly", emptyRequests, emptySources, emptyDistributions),
+    monthly: buildDepartmentSupplyAnalyticsPeriod("monthly", emptyRequests, emptySources, emptyDistributions),
+    yearly: buildDepartmentSupplyAnalyticsPeriod("yearly", emptyRequests, emptySources, emptyDistributions),
+  });
+
+  if (!profile?.permissions["Manage department requests"] || profile.departmentId === null || !profile.department) {
+    return empty();
+  }
+
+  const supabase = await createClient();
+  const today = phCalendarDate(new Date());
+  const yearlyBuckets = buildDepartmentAnalyticsBuckets("yearly", today);
+  const earliest = yearlyBuckets[0]?.start ?? new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
+  // The query boundary is Philippine midnight converted to UTC.
+  const createdAtFrom = new Date(earliest.getTime() - 8 * 60 * 60 * 1000).toISOString();
+
+  const requests: DepartmentAnalyticsRequestRow[] = [];
+  const pageSize = 1000;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from("releases")
+      .select("release_id, ris_number, created_at, status, release_items(release_item_id, item_id, quantity, items(item_name, unit))")
+      .eq("department", profile.department)
+      .like("ris_number", "REQ-%")
+      .neq("status", "draft")
+      .gte("created_at", createdAtFrom)
+      .order("created_at", { ascending: true })
+      .range(offset, offset + pageSize - 1)
+      .returns<DepartmentAnalyticsRequestRow[]>();
+
+    if (error) return empty();
+    const batch = data ?? [];
+    requests.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+
+  const parentRows: { id: number }[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from("department_consolidated_requests")
+      .select("id")
+      .eq("department_id", profile.departmentId)
+      .gte("created_at", createdAtFrom)
+      .range(offset, offset + pageSize - 1)
+      .returns<{ id: number }[]>();
+
+    if (error) return empty();
+    const batch = data ?? [];
+    parentRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+
+  const parentIds = parentRows.map((row) => row.id);
+  const activeSourceIds = new Set<number>();
+  const distributedBySourceLine = new Map<number, number>();
+
+  if (parentIds.length > 0) {
+    const sourceRows: { source_release_id: number | null; is_active: boolean }[] = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase
+        .from("department_request_sources")
+        .select("source_release_id, is_active")
+        .in("consolidated_request_id", parentIds)
+        .range(offset, offset + pageSize - 1)
+        .returns<{ source_release_id: number | null; is_active: boolean }[]>();
+
+      if (error) return empty();
+      const batch = data ?? [];
+      sourceRows.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    for (const source of sourceRows) {
+      if (source.is_active && source.source_release_id !== null) activeSourceIds.add(source.source_release_id);
+    }
+
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase
+        .from("department_distributions")
+        .select("source_release_item_id, quantity")
+        .in("consolidated_request_id", parentIds)
+        .range(offset, offset + pageSize - 1)
+        .returns<{ source_release_item_id: number; quantity: number }[]>();
+
+      if (error) return empty();
+      const batch = data ?? [];
+      for (const distribution of batch) {
+        distributedBySourceLine.set(
+          distribution.source_release_item_id,
+          (distributedBySourceLine.get(distribution.source_release_item_id) ?? 0) + Number(distribution.quantity),
+        );
+      }
+      if (batch.length < pageSize) break;
+    }
+  }
+
+  return {
+    available: true,
+    weekly: buildDepartmentSupplyAnalyticsPeriod("weekly", requests, activeSourceIds, distributedBySourceLine),
+    monthly: buildDepartmentSupplyAnalyticsPeriod("monthly", requests, activeSourceIds, distributedBySourceLine),
+    yearly: buildDepartmentSupplyAnalyticsPeriod("yearly", requests, activeSourceIds, distributedBySourceLine),
+  };
+}
+
+/** Dashboard widget — excludes drafts and original faculty requests already linked to a consolidated RIS. */
 export async function getPendingRequests(limit = 10): Promise<PendingRequestSummary[]> {
   const supabase = await createClient();
-  const { data } = await supabase
-    .from("releases")
-    .select("ris_number, department, status, release_items(quantity, items(item_name, unit))")
-    .neq("status", "draft")
-    .order("created_at", { ascending: false })
-    .limit(limit)
-    .returns<
+  const [{ data }, { data: linkedSources }] = await Promise.all([
+    supabase
+      .from("releases")
+      .select("release_id, ris_number, department, status, release_items(quantity, items(item_name, unit))")
+      .not("ris_number", "like", "REQ-%")
+      .neq("status", "draft")
+      .order("created_at", { ascending: false })
+      .returns<
       {
+        release_id: number;
         ris_number: string;
         department: string | null;
         status: string;
         release_items: { quantity: number; items: { item_name: string; unit: string } | null }[] | null;
       }[]
-    >();
+      >(),
+    supabase.from("department_request_sources").select("source_release_id").eq("is_active", true),
+  ]);
 
-  return (data ?? []).map((row) => {
+  const linkedIds = new Set((linkedSources ?? []).map((row) => row.source_release_id));
+
+  return (data ?? []).filter((row) => !linkedIds.has(row.release_id)).slice(0, limit).map((row) => {
     const first = row.release_items?.[0];
     return {
       refNo: row.ris_number,
@@ -1126,6 +1707,441 @@ export async function getPendingRequests(limit = 10): Promise<PendingRequestSumm
       qty: first ? `${first.quantity} ${first.items?.unit ?? ""}`.trim() : "—",
       status: mapReleaseStatus(row.status),
     };
+  });
+}
+
+// ---------------------------------------------------------------------
+// Annual Supply Needs Planning
+// ---------------------------------------------------------------------
+
+type AnnualSupplyCycleRow = {
+  cycle_id: number;
+  academic_year: string;
+  starts_on: string;
+  ends_on: string;
+  submission_deadline: string | null;
+  status: string;
+  created_at: string;
+};
+
+function mapAnnualSupplyCycle(row: AnnualSupplyCycleRow): AnnualSupplyCycle {
+  return {
+    cycleId: Number(row.cycle_id),
+    academicYear: row.academic_year,
+    startsOn: row.starts_on,
+    endsOn: row.ends_on,
+    submissionDeadline: row.submission_deadline,
+    status: row.status as AnnualSupplyCycleStatus,
+    createdAt: row.created_at,
+  };
+}
+
+export async function getAnnualSupplyCycles(): Promise<AnnualSupplyCycle[]> {
+  const supabase = await createClient();
+  const { data } = await supabase
+    .from("annual_supply_cycles")
+    .select("cycle_id, academic_year, starts_on, ends_on, submission_deadline, status, created_at")
+    .order("starts_on", { ascending: false })
+    .returns<AnnualSupplyCycleRow[]>();
+  return (data ?? []).map(mapAnnualSupplyCycle);
+}
+
+type AnnualSupplyNeedRow = {
+  need_id: number;
+  cycle_id: number;
+  requested_by: string;
+  department_id: number;
+  item_id: number | null;
+  item_name: string;
+  specifications: string;
+  category_name: string | null;
+  unit: string;
+  requested_quantity: number;
+  intended_use: string;
+  justification: string;
+  quantity_basis: string;
+  expected_usage_period: string;
+  priority: string;
+  priority_justification: string | null;
+  status: string;
+  review_remarks: string | null;
+  created_at: string;
+  users?: { full_name: string } | null;
+  departments?: { dept_name: string } | null;
+};
+
+function mapAnnualSupplyNeed(row: AnnualSupplyNeedRow, academicYear: string): AnnualSupplyNeed {
+  return {
+    needId: Number(row.need_id),
+    cycleId: Number(row.cycle_id),
+    academicYear,
+    itemId: row.item_id === null ? null : Number(row.item_id),
+    itemName: row.item_name,
+    specifications: row.specifications,
+    categoryName: row.category_name ?? "",
+    unit: row.unit,
+    requestedQuantity: Number(row.requested_quantity),
+    intendedUse: row.intended_use,
+    justification: row.justification,
+    quantityBasis: row.quantity_basis,
+    expectedUsagePeriod: row.expected_usage_period,
+    priority: (row.priority === "high" || row.priority === "critical" ? row.priority : "normal"),
+    priorityJustification: row.priority_justification ?? "",
+    requestedBy: row.users?.full_name ?? "Faculty / Staff",
+    department: row.departments?.dept_name ?? "—",
+    status: row.status as AnnualSupplyNeed["status"],
+    reviewRemarks: row.review_remarks,
+    createdAt: row.created_at,
+  };
+}
+
+export async function getMyAnnualSupplyNeeds(): Promise<AnnualSupplyNeed[]> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  const [{ data: needs }, cycles] = await Promise.all([
+    supabase
+      .from("annual_supply_needs")
+      .select("need_id, cycle_id, requested_by, department_id, item_id, item_name, specifications, category_name, unit, requested_quantity, intended_use, justification, quantity_basis, expected_usage_period, priority, priority_justification, status, review_remarks, created_at")
+      .eq("requested_by", user.id)
+      .order("created_at", { ascending: false })
+      .returns<AnnualSupplyNeedRow[]>(),
+    getAnnualSupplyCycles(),
+  ]);
+  const rows = needs ?? [];
+  const needIds = rows.map((row) => row.need_id);
+  const { data: sourceRows } = needIds.length
+    ? await supabase.from("department_supply_plan_sources").select("need_id, plan_item_id").in("need_id", needIds).returns<{ need_id: number; plan_item_id: number }[]>()
+    : { data: [] as { need_id: number; plan_item_id: number }[] };
+  const planItemIds = Array.from(new Set((sourceRows ?? []).map((row) => row.plan_item_id)));
+  const { data: decisionRows } = planItemIds.length
+    ? await supabase.from("department_supply_plan_items").select("plan_item_id, review_status, approved_quantity, review_remarks").in("plan_item_id", planItemIds).returns<{ plan_item_id: number; review_status: string; approved_quantity: number | null; review_remarks: string | null }[]>()
+    : { data: [] as { plan_item_id: number; review_status: string; approved_quantity: number | null; review_remarks: string | null }[] };
+  const sourceByNeed = new Map((sourceRows ?? []).map((row) => [row.need_id, row.plan_item_id]));
+  const decisionsByItem = new Map((decisionRows ?? []).map((row) => [row.plan_item_id, row]));
+  const years = new Map(cycles.map((cycle) => [cycle.cycleId, cycle.academicYear]));
+  return rows.map((row) => {
+    const mapped = mapAnnualSupplyNeed(row, years.get(row.cycle_id) ?? "—");
+    const decision = decisionsByItem.get(sourceByNeed.get(row.need_id) ?? -1);
+    return decision ? {
+      ...mapped,
+      supplyDecision: decision.review_status as AnnualSupplyNeed["supplyDecision"],
+      approvedQuantity: decision.approved_quantity === null ? null : Number(decision.approved_quantity),
+      supplyRemarks: decision.review_remarks,
+    } : mapped;
+  });
+}
+
+export async function getDepartmentAnnualSupplyPlanningData(): Promise<DepartmentAnnualSupplyPlanningData> {
+  const empty: DepartmentAnnualSupplyPlanningData = { department: null, cycle: null, needs: [], plan: null };
+  const profile = await getCurrentUserProfile();
+  if (profile?.role !== "Department Head" || !profile.permissions["Manage department requests"] || !profile.department || profile.departmentId === null) return empty;
+  const supabase = await createClient();
+  const cycles = await getAnnualSupplyCycles();
+  const cycle = cycles.find((entry) => ["open", "department_review", "supply_review", "finalized"].includes(entry.status)) ?? null;
+  if (!cycle) return { ...empty, department: profile.department };
+
+  const [{ data: needRows }, { data: planRow }] = await Promise.all([
+    supabase
+      .from("annual_supply_needs")
+      .select("need_id, cycle_id, requested_by, department_id, item_id, item_name, specifications, category_name, unit, requested_quantity, intended_use, justification, quantity_basis, expected_usage_period, priority, priority_justification, status, review_remarks, created_at, users!annual_supply_needs_requested_by_fkey(full_name), departments(dept_name)")
+      .eq("cycle_id", cycle.cycleId)
+      .eq("department_id", profile.departmentId)
+      .order("created_at", { ascending: false })
+      .returns<AnnualSupplyNeedRow[]>(),
+    supabase
+      .from("department_supply_plans")
+      .select("plan_id, plan_ref, cycle_id, department_id, status, approval_outcome, purpose, submitted_at")
+      .eq("cycle_id", cycle.cycleId)
+      .eq("department_id", profile.departmentId)
+      .maybeSingle<{
+        plan_id: number; plan_ref: string; cycle_id: number; department_id: number;
+        status: "submitted" | "finalized"; approval_outcome: DepartmentAnnualSupplyPlan["approvalOutcome"];
+        purpose: string | null; submitted_at: string;
+      }>(),
+  ]);
+
+  let plan: DepartmentAnnualSupplyPlan | null = null;
+  if (planRow) {
+    const [{ data: planItems }, { data: sources }] = await Promise.all([
+      supabase
+        .from("department_supply_plan_items")
+        .select("plan_item_id, item_id, item_name, specifications, category_name, unit, department_requested_quantity, available_stock_snapshot, estimated_unit_cost, approved_quantity, review_status, review_remarks")
+        .eq("plan_id", planRow.plan_id)
+        .order("item_name")
+        .returns<{
+          plan_item_id: number; item_id: number | null; item_name: string; specifications: string;
+          category_name: string | null; unit: string; department_requested_quantity: number;
+          available_stock_snapshot: number; estimated_unit_cost: number | null; approved_quantity: number | null;
+          review_status: string; review_remarks: string | null;
+        }[]>(),
+      supabase
+        .from("department_supply_plan_sources")
+        .select("plan_item_id")
+        .returns<{ plan_item_id: number }[]>(),
+    ]);
+    const sourceCounts = new Map<number, number>();
+    for (const source of sources ?? []) sourceCounts.set(source.plan_item_id, (sourceCounts.get(source.plan_item_id) ?? 0) + 1);
+    const planItemIds = (planItems ?? []).map((row) => row.plan_item_id);
+    const { data: deliveryRows } = planItemIds.length
+      ? await supabase.from("delivery_items").select("annual_supply_plan_item_id, quantity").in("annual_supply_plan_item_id", planItemIds).returns<{ annual_supply_plan_item_id: number | null; quantity: number }[]>()
+      : { data: [] as { annual_supply_plan_item_id: number | null; quantity: number }[] };
+    const receivedByPlanItem = new Map<number, number>();
+    for (const delivery of deliveryRows ?? []) {
+      if (delivery.annual_supply_plan_item_id !== null) receivedByPlanItem.set(delivery.annual_supply_plan_item_id, (receivedByPlanItem.get(delivery.annual_supply_plan_item_id) ?? 0) + Number(delivery.quantity));
+    }
+    const items: AnnualSupplyPlanItem[] = (planItems ?? []).map((row) => {
+      const receivedQuantity = receivedByPlanItem.get(Number(row.plan_item_id)) ?? 0;
+      const approvedQuantity = row.approved_quantity === null ? null : Number(row.approved_quantity);
+      return ({
+      planItemId: Number(row.plan_item_id),
+      itemId: row.item_id === null ? null : Number(row.item_id),
+      itemName: row.item_name,
+      specifications: row.specifications,
+      categoryName: row.category_name,
+      unit: row.unit,
+      departmentRequestedQuantity: Number(row.department_requested_quantity),
+      availableStock: Number(row.available_stock_snapshot),
+      estimatedUnitCost: row.estimated_unit_cost === null ? null : Number(row.estimated_unit_cost),
+      approvedQuantity,
+      receivedQuantity,
+      remainingQuantity: approvedQuantity === null ? null : Math.max(0, approvedQuantity - receivedQuantity),
+      reviewStatus: row.review_status as AnnualSupplyPlanItem["reviewStatus"],
+      reviewRemarks: row.review_remarks,
+      sourceCount: sourceCounts.get(Number(row.plan_item_id)) ?? 0,
+    });
+    });
+    plan = {
+      planId: Number(planRow.plan_id),
+      planRef: planRow.plan_ref,
+      cycleId: Number(planRow.cycle_id),
+      academicYear: cycle.academicYear,
+      department: profile.department,
+      status: planRow.status,
+      approvalOutcome: planRow.approval_outcome,
+      purpose: planRow.purpose,
+      submittedAt: planRow.submitted_at,
+      items,
+    };
+  }
+
+  return {
+    department: profile.department,
+    cycle,
+    needs: (needRows ?? []).map((row) => mapAnnualSupplyNeed(row, cycle.academicYear)),
+    plan,
+  };
+}
+
+export async function getAnnualSupplyPlansForReview(): Promise<DepartmentAnnualSupplyPlan[]> {
+  const profile = await getCurrentUserProfile();
+  if (!profile || !(profile.role === "Admin" || profile.permissions["Review annual supply plans"])) return [];
+  const supabase = await createClient();
+  const [{ data: planRows }, cycles] = await Promise.all([
+    supabase
+      .from("department_supply_plans")
+      .select("plan_id, plan_ref, cycle_id, department_id, status, approval_outcome, purpose, submitted_at")
+      .eq("status", "submitted")
+      .order("submitted_at", { ascending: true })
+      .returns<{
+        plan_id: number; plan_ref: string; cycle_id: number; department_id: number;
+        status: "submitted" | "finalized"; approval_outcome: DepartmentAnnualSupplyPlan["approvalOutcome"];
+        purpose: string | null; submitted_at: string;
+      }[]>(),
+    getAnnualSupplyCycles(),
+  ]);
+  const eligibleCycles = new Map(cycles.filter((cycle) => cycle.status === "supply_review").map((cycle) => [cycle.cycleId, cycle]));
+  const rows = (planRows ?? []).filter((row) => eligibleCycles.has(row.cycle_id));
+  if (!rows.length) return [];
+
+  const planIds = rows.map((row) => row.plan_id);
+  const deptIds = Array.from(new Set(rows.map((row) => row.department_id)));
+  const [{ data: planItems }, { data: departments }] = await Promise.all([
+    supabase
+      .from("department_supply_plan_items")
+      .select("plan_item_id, plan_id, item_id, item_name, specifications, category_name, unit, department_requested_quantity, available_stock_snapshot, estimated_unit_cost, approved_quantity, review_status, review_remarks")
+      .in("plan_id", planIds)
+      .order("item_name")
+      .returns<{
+        plan_item_id: number; plan_id: number; item_id: number | null; item_name: string; specifications: string;
+        category_name: string | null; unit: string; department_requested_quantity: number;
+        available_stock_snapshot: number; estimated_unit_cost: number | null; approved_quantity: number | null;
+        review_status: string; review_remarks: string | null;
+      }[]>(),
+    supabase.from("departments").select("dept_id, dept_name").in("dept_id", deptIds).returns<{ dept_id: number; dept_name: string }[]>(),
+  ]);
+  const planItemIds = (planItems ?? []).map((item) => item.plan_item_id);
+  const inventoryItemIds = Array.from(new Set((planItems ?? []).flatMap((item) => item.item_id === null ? [] : [item.item_id])));
+  const [{ data: sourceRows }, { data: currentInventoryRows }] = await Promise.all([
+    planItemIds.length
+      ? supabase.from("department_supply_plan_sources").select("plan_item_id").in("plan_item_id", planItemIds).returns<{ plan_item_id: number }[]>()
+      : Promise.resolve({ data: [] as { plan_item_id: number }[] }),
+    inventoryItemIds.length
+      ? supabase.from("items").select("item_id, stock_quantity, unit_cost").in("item_id", inventoryItemIds).returns<{ item_id: number; stock_quantity: number; unit_cost: number | null }[]>()
+      : Promise.resolve({ data: [] as { item_id: number; stock_quantity: number; unit_cost: number | null }[] }),
+  ]);
+  const sourceCounts = new Map<number, number>();
+  for (const source of sourceRows ?? []) sourceCounts.set(source.plan_item_id, (sourceCounts.get(source.plan_item_id) ?? 0) + 1);
+  const currentInventory = new Map((currentInventoryRows ?? []).map((row) => [row.item_id, row]));
+  const deptNames = new Map((departments ?? []).map((row) => [row.dept_id, row.dept_name]));
+  const grouped = new Map<number, AnnualSupplyPlanItem[]>();
+  for (const row of planItems ?? []) {
+    const list = grouped.get(row.plan_id) ?? [];
+    list.push({
+      planItemId: Number(row.plan_item_id), itemId: row.item_id === null ? null : Number(row.item_id),
+      itemName: row.item_name, specifications: row.specifications, categoryName: row.category_name,
+      unit: row.unit, departmentRequestedQuantity: Number(row.department_requested_quantity),
+      availableStock: Number(currentInventory.get(row.item_id ?? -1)?.stock_quantity ?? row.available_stock_snapshot),
+      estimatedUnitCost: currentInventory.get(row.item_id ?? -1)?.unit_cost == null
+        ? (row.estimated_unit_cost === null ? null : Number(row.estimated_unit_cost))
+        : Number(currentInventory.get(row.item_id ?? -1)?.unit_cost),
+      approvedQuantity: row.approved_quantity === null ? null : Number(row.approved_quantity),
+      reviewStatus: row.review_status as AnnualSupplyPlanItem["reviewStatus"],
+      reviewRemarks: row.review_remarks, sourceCount: sourceCounts.get(Number(row.plan_item_id)) ?? 0,
+    });
+    grouped.set(row.plan_id, list);
+  }
+
+  return rows.map((row) => ({
+    planId: Number(row.plan_id), planRef: row.plan_ref ?? `PLAN-${row.plan_id}`,
+    cycleId: Number(row.cycle_id), academicYear: eligibleCycles.get(row.cycle_id)?.academicYear ?? "—",
+    department: deptNames.get(row.department_id) ?? "—", status: row.status,
+    approvalOutcome: row.approval_outcome, purpose: row.purpose, submittedAt: row.submitted_at,
+    items: grouped.get(row.plan_id) ?? [],
+  }));
+}
+
+export async function getAnnualSupplyPlanArchives(): Promise<DepartmentAnnualSupplyPlan[]> {
+  const profile = await getCurrentUserProfile();
+  if (!profile || !(profile.role === "Admin" || profile.permissions["Review annual supply plans"] || profile.permissions["Manage department requests"])) return [];
+  const supabase = await createClient();
+  let planQuery = supabase
+    .from("department_supply_plans")
+    .select("plan_id, plan_ref, cycle_id, department_id, status, approval_outcome, purpose, submitted_at")
+    .eq("status", "finalized")
+    .order("submitted_at", { ascending: false });
+  if (profile.permissions["Manage department requests"] && !profile.permissions["Review annual supply plans"] && profile.role !== "Admin" && profile.departmentId !== null) {
+    planQuery = planQuery.eq("department_id", profile.departmentId);
+  }
+  const [{ data: rows }, cycles] = await Promise.all([
+    planQuery.returns<{
+      plan_id: number; plan_ref: string; cycle_id: number; department_id: number;
+      status: "submitted" | "finalized"; approval_outcome: DepartmentAnnualSupplyPlan["approvalOutcome"];
+      purpose: string | null; submitted_at: string;
+    }[]>(),
+    getAnnualSupplyCycles(),
+  ]);
+  if (!rows?.length) return [];
+  const planIds = rows.map((row) => row.plan_id);
+  const deptIds = Array.from(new Set(rows.map((row) => row.department_id)));
+  const [{ data: planItems }, { data: departments }] = await Promise.all([
+    supabase.from("department_supply_plan_items")
+      .select("plan_item_id, plan_id, item_id, item_name, specifications, category_name, unit, department_requested_quantity, available_stock_snapshot, estimated_unit_cost, approved_quantity, review_status, review_remarks")
+      .in("plan_id", planIds).order("item_name")
+      .returns<{
+        plan_item_id: number; plan_id: number; item_id: number | null; item_name: string; specifications: string;
+        category_name: string | null; unit: string; department_requested_quantity: number;
+        available_stock_snapshot: number; estimated_unit_cost: number | null; approved_quantity: number | null;
+        review_status: string; review_remarks: string | null;
+      }[]>(),
+    supabase.from("departments").select("dept_id, dept_name").in("dept_id", deptIds).returns<{ dept_id: number; dept_name: string }[]>(),
+  ]);
+  const itemIds = (planItems ?? []).map((item) => item.plan_item_id);
+  const [{ data: sourceRows }, { data: deliveryRows }] = await Promise.all([
+    itemIds.length
+      ? supabase.from("department_supply_plan_sources").select("plan_item_id").in("plan_item_id", itemIds).returns<{ plan_item_id: number }[]>()
+      : Promise.resolve({ data: [] as { plan_item_id: number }[] }),
+    itemIds.length
+      ? supabase.from("delivery_items").select("annual_supply_plan_item_id, quantity").in("annual_supply_plan_item_id", itemIds).returns<{ annual_supply_plan_item_id: number | null; quantity: number }[]>()
+      : Promise.resolve({ data: [] as { annual_supply_plan_item_id: number | null; quantity: number }[] }),
+  ]);
+  const sourceCounts = new Map<number, number>();
+  for (const source of sourceRows ?? []) sourceCounts.set(source.plan_item_id, (sourceCounts.get(source.plan_item_id) ?? 0) + 1);
+  const receivedByPlanItem = new Map<number, number>();
+  for (const delivery of deliveryRows ?? []) {
+    if (delivery.annual_supply_plan_item_id !== null) receivedByPlanItem.set(delivery.annual_supply_plan_item_id, (receivedByPlanItem.get(delivery.annual_supply_plan_item_id) ?? 0) + Number(delivery.quantity));
+  }
+  const grouped = new Map<number, AnnualSupplyPlanItem[]>();
+  for (const row of planItems ?? []) {
+    const list = grouped.get(row.plan_id) ?? [];
+    const receivedQuantity = receivedByPlanItem.get(Number(row.plan_item_id)) ?? 0;
+    const approvedQuantity = row.approved_quantity === null ? null : Number(row.approved_quantity);
+    list.push({
+      planItemId: Number(row.plan_item_id), itemId: row.item_id === null ? null : Number(row.item_id),
+      itemName: row.item_name, specifications: row.specifications, categoryName: row.category_name,
+      unit: row.unit, departmentRequestedQuantity: Number(row.department_requested_quantity),
+      availableStock: Number(row.available_stock_snapshot),
+      estimatedUnitCost: row.estimated_unit_cost === null ? null : Number(row.estimated_unit_cost),
+      approvedQuantity, receivedQuantity,
+      remainingQuantity: approvedQuantity === null ? null : Math.max(0, approvedQuantity - receivedQuantity),
+      reviewStatus: row.review_status as AnnualSupplyPlanItem["reviewStatus"],
+      reviewRemarks: row.review_remarks, sourceCount: sourceCounts.get(Number(row.plan_item_id)) ?? 0,
+    });
+    grouped.set(row.plan_id, list);
+  }
+  const deptNames = new Map((departments ?? []).map((row) => [row.dept_id, row.dept_name]));
+  const cycleYears = new Map(cycles.map((cycle) => [cycle.cycleId, cycle.academicYear]));
+  return rows.map((row) => ({
+    planId: Number(row.plan_id), planRef: row.plan_ref ?? `PLAN-${row.plan_id}`,
+    cycleId: Number(row.cycle_id), academicYear: cycleYears.get(row.cycle_id) ?? "—",
+    department: deptNames.get(row.department_id) ?? "—", status: row.status,
+    approvalOutcome: row.approval_outcome, purpose: row.purpose, submittedAt: row.submitted_at,
+    items: grouped.get(row.plan_id) ?? [],
+  }));
+}
+
+export async function getAnnualSupplyDeliveryOptions(): Promise<AnnualSupplyDeliveryOption[]> {
+  const profile = await getCurrentUserProfile();
+  if (!profile || !(profile.role === "Admin" || profile.permissions["Record deliveries"])) return [];
+  const supabase = await createClient();
+  const [{ data: plans }, cycles] = await Promise.all([
+    supabase
+      .from("department_supply_plans")
+      .select("plan_id, plan_ref, cycle_id, department_id")
+      .eq("status", "finalized")
+      .returns<{ plan_id: number; plan_ref: string; cycle_id: number; department_id: number }[]>(),
+    getAnnualSupplyCycles(),
+  ]);
+  if (!plans?.length) return [];
+  const cycleById = new Map(cycles.map((cycle) => [cycle.cycleId, cycle]));
+  const eligiblePlans = plans.filter((plan) => cycleById.get(plan.cycle_id)?.status === "finalized");
+  if (!eligiblePlans.length) return [];
+  const planIds = eligiblePlans.map((plan) => plan.plan_id);
+  const deptIds = Array.from(new Set(eligiblePlans.map((plan) => plan.department_id)));
+  const [{ data: planItems }, { data: departments }] = await Promise.all([
+    supabase
+      .from("department_supply_plan_items")
+      .select("plan_item_id, plan_id, item_name, unit, approved_quantity, review_status")
+      .in("plan_id", planIds)
+      .in("review_status", ["approved", "partially_approved"])
+      .returns<{ plan_item_id: number; plan_id: number; item_name: string; unit: string; approved_quantity: number | null; review_status: string }[]>(),
+    supabase.from("departments").select("dept_id, dept_name").in("dept_id", deptIds).returns<{ dept_id: number; dept_name: string }[]>(),
+  ]);
+  if (!planItems?.length) return [];
+  const itemIds = planItems.map((item) => item.plan_item_id);
+  const { data: deliveredRows } = await supabase
+    .from("delivery_items")
+    .select("annual_supply_plan_item_id, quantity")
+    .in("annual_supply_plan_item_id", itemIds)
+    .returns<{ annual_supply_plan_item_id: number | null; quantity: number }[]>();
+  const delivered = new Map<number, number>();
+  for (const row of deliveredRows ?? []) {
+    if (row.annual_supply_plan_item_id !== null) delivered.set(row.annual_supply_plan_item_id, (delivered.get(row.annual_supply_plan_item_id) ?? 0) + Number(row.quantity));
+  }
+  const planById = new Map(eligiblePlans.map((plan) => [plan.plan_id, plan]));
+  const deptNames = new Map((departments ?? []).map((row) => [row.dept_id, row.dept_name]));
+  return planItems.flatMap((item) => {
+    const plan = planById.get(item.plan_id);
+    const approvedQuantity = Number(item.approved_quantity ?? 0);
+    const receivedQuantity = delivered.get(item.plan_item_id) ?? 0;
+    const remainingQuantity = Math.max(0, approvedQuantity - receivedQuantity);
+    if (!plan || remainingQuantity <= 0) return [];
+    return [{
+      planItemId: Number(item.plan_item_id), planRef: plan.plan_ref ?? `PLAN-${plan.plan_id}`,
+      academicYear: cycleById.get(plan.cycle_id)?.academicYear ?? "—",
+      department: deptNames.get(plan.department_id) ?? "—", itemName: item.item_name,
+      unit: item.unit, approvedQuantity, receivedQuantity, remainingQuantity,
+    }];
   });
 }
 
@@ -1264,9 +2280,9 @@ export async function getRoleDefinitions(): Promise<RoleDefinition[]> {
   const supabase = await createClient();
 
   const [{ data: roles }, { data: permissions }, { data: users }] = await Promise.all([
-    supabase.from("roles").select("role_id, name, description"),
-    supabase.from("role_permissions").select("role_id, permission_key, allowed"),
-    supabase.from("users").select("role_id"),
+    supabase.from("roles").select("role_id, name, description").returns<{ role_id: number; name: string; description: string | null }[]>(),
+    supabase.from("role_permissions").select("role_id, permission_key, allowed").returns<{ role_id: number; permission_key: string; allowed: boolean }[]>(),
+    supabase.from("users").select("role_id").returns<{ role_id: number }[]>(),
   ]);
 
   return (roles ?? []).map((role) => {

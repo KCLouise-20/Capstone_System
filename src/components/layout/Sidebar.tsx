@@ -10,11 +10,15 @@ import {
   Truck,
   FileText,
   BarChart3,
-  Heart,
+  CalendarDays,
+  ClipboardCheck,
   Users,
   ShieldCheck,
   Settings,
   ScrollText,
+  CalendarCog,
+  ClipboardList,
+  History,
   LogOut,
   Menu,
   X,
@@ -36,21 +40,34 @@ interface NavEntry {
 // actually reads that same flag). Matches exactly what each table's RLS
 // checks (has_permission(...) in migrations 04/05/06/07), so a nav item
 // only ever appears when the underlying page will actually work, not just
-// when a role name matches. "Request Supplies" and "Wish List" are the
-// exceptions — neither is a togglable permission key, they're available to
-// every signed-in account regardless of role.
+// when a role name matches. Request Supplies and Annual Supply Planning are
+// shown to Faculty/Staff accounts; annual plan review/history links are
+// permission-gated and backed by matching server-side guards and RLS.
 function buildMainNav(role: string | null, permissions: Record<string, boolean>): NavEntry[] {
   const nav: NavEntry[] = [
     { href: "/dashboard", label: "Dashboard", icon: LayoutGrid },
-    { href: "/wishlist", label: "Wish List", icon: Heart },
   ];
+  if (role === "Faculty / Staff" || role === "Faculty" || role === "Staff") {
+    nav.push({ href: "/annual-supply-planning", label: "Annual Supply Planning", icon: CalendarDays });
+  }
   if (permissions["Manage inventory"]) nav.push({ href: "/inventory", label: "Inventory", icon: Package });
   if (permissions["Record deliveries"]) nav.push({ href: "/deliveries", label: "Deliveries", icon: Truck });
   if (permissions["Process RIS"] || permissions["Approve requests"]) {
     nav.push({ href: "/releases", label: "Releases (RIS)", icon: FileText });
   }
   if (permissions["Generate reports"]) nav.push({ href: "/reports", label: "Reports", icon: BarChart3 });
-  if (role === "Faculty / Staff") {
+  if (role === "Department Head" && permissions["Manage department requests"]) {
+    nav.push({ href: "/department/requests", label: "Department Requests", icon: ClipboardList });
+    nav.push({ href: "/department/history", label: "Consolidated History", icon: History });
+    nav.push({ href: "/department/annual-planning", label: "Department Supply Planning", icon: CalendarDays });
+  }
+  if (permissions["Review annual supply plans"]) {
+    nav.push({ href: "/annual-planning/review", label: "Annual Supply Plan Review", icon: ClipboardCheck });
+    nav.push({ href: "/annual-planning/archives", label: "Annual Plan Archives", icon: History });
+  } else if (role === "Department Head" && permissions["Manage department requests"]) {
+    nav.push({ href: "/annual-planning/archives", label: "Annual Plan History", icon: History });
+  }
+  if (role === "Faculty / Staff" || role === "Faculty" || role === "Staff") {
     nav.push({ href: "/request-supplies", label: "Request Supplies", icon: Package });
   }
   return nav;
@@ -60,6 +77,7 @@ const adminNav: NavEntry[] = [
   { href: "/admin/users", label: "Manage Users", icon: Users },
   { href: "/admin/roles", label: "Roles", icon: ShieldCheck },
   { href: "/admin/settings", label: "System Settings", icon: Settings },
+  { href: "/admin/annual-supply-cycles", label: "Academic Year Cycles", icon: CalendarCog },
   { href: "/admin/logs", label: "System Logs", icon: ScrollText },
 ];
 

@@ -13,10 +13,12 @@ import {
   getSystemSettings,
   getCurrentUserProfile,
   getMyRequests,
-  getWishListItems,
+  getMyAnnualSupplyNeeds,
+  getDepartmentSupplyAnalytics,
 } from "@/lib/supabase/queries";
 import { DashboardActions } from "./DashboardActions";
 import { EndUserDashboard } from "./EndUserDashboard";
+import { DepartmentSupplyAnalytics } from "./DepartmentSupplyAnalytics";
 
 // Red/yellow/blue/green bands over a category's healthPercent (% of its
 // items that are OK stock, not Low/Critical — see getStockByCategory()),
@@ -31,15 +33,37 @@ function categoryBarColor(healthPercent: number, redMax: number, yellowMax: numb
 export default async function DashboardPage() {
   const profile = await getCurrentUserProfile();
 
-  // Faculty/Staff gets its own dashboard shaped around their actual Use
-  // Case Diagram scope (their own requests, wish list) rather than the
-  // Officer/Admin operational-overview widgets below, which they have no
-  // permission to act on. See EndUserDashboard.tsx.
-  if (profile?.role === "Faculty / Staff") {
-    const [myRequests, wishItems] = await Promise.all([getMyRequests(), getWishListItems(false)]);
+  // A Department Head whose only operational access is department request
+  // management should not be sent through the Supply Officer dashboard
+  // queries. Those metrics are intentionally outside this role's scope.
+  const hasOtherOperationsPermission = [
+    "Manage inventory",
+    "Record deliveries",
+    "Process RIS",
+    "Approve requests",
+    "Generate reports",
+  ].some((permission) => profile?.permissions[permission]);
+  if (
+    profile?.permissions["Manage department requests"] &&
+    (profile.role === "Department Head" || !hasOtherOperationsPermission)
+  ) {
+    const analytics = await getDepartmentSupplyAnalytics();
     return (
       <AppShell title="Dashboard">
-        <EndUserDashboard myRequests={myRequests} wishItems={wishItems} />
+        <DepartmentSupplyAnalytics data={analytics} />
+      </AppShell>
+    );
+  }
+
+  // Faculty/Staff gets its own dashboard shaped around their actual Use
+  // Case Diagram scope (their own requests and annual supply requirements) rather than the
+  // Officer/Admin operational-overview widgets below, which they have no
+  // permission to act on. See EndUserDashboard.tsx.
+  if (profile?.role === "Faculty / Staff" || profile?.role === "Faculty" || profile?.role === "Staff") {
+    const [myRequests, annualNeeds] = await Promise.all([getMyRequests(), getMyAnnualSupplyNeeds()]);
+    return (
+      <AppShell title="Dashboard">
+        <EndUserDashboard myRequests={myRequests} annualNeeds={annualNeeds} />
       </AppShell>
     );
   }

@@ -8,7 +8,7 @@ import {
   FileText,
   BarChart3,
   ClipboardList,
-  Heart,
+  CalendarDays,
   ShieldCheck,
   ArrowRight,
 } from "lucide-react";
@@ -25,7 +25,7 @@ const features = [
   { icon: FileText, label: "Releases (RIS)", desc: "Process and approve requests; stock adjusts on approval." },
   { icon: BarChart3, label: "Reports", desc: "Per-item stock card ledger, plus period and SCIO summaries." },
   { icon: ClipboardList, label: "Request Supplies", desc: "Faculty/staff submit a request and track its status." },
-  { icon: Heart, label: "Wish List", desc: "Suggest materials not yet in the catalog and confirm demand, with requesters kept private." },
+  { icon: CalendarDays, label: "Annual Supply Planning", desc: "Collect justified faculty requirements, consolidate departmental demand, and review annual supply needs." },
   { icon: ShieldCheck, label: "Admin Tools", desc: "Users, roles, system settings, and an audit log." },
 ];
 
