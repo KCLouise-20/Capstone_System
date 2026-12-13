@@ -31,11 +31,30 @@ export function DepartmentAnnualPlanningClient({ data }: { data: DepartmentAnnua
   const submitted = data.needs.filter((need) => need.status === "submitted").length;
   const endorsed = data.needs.filter((need) => need.status === "endorsed").length;
   const returned = data.needs.filter((need) => need.status === "returned").length;
+  const endorsedIds = useMemo(
+    () => data.needs.filter((need) => need.status === "endorsed").map((need) => need.needId),
+    [data.needs],
+  );
   const selectedEndorsed = useMemo(() => data.needs.filter((need) => selectedIds.has(need.needId) && need.status === "endorsed"), [data.needs, selectedIds]);
+  const allEndorsedSelected = endorsedIds.length > 0 && endorsedIds.every((id) => selectedIds.has(id));
   const unresolved = data.needs.some((need) => need.status === "submitted" || need.status === "returned");
+  // Department Head review and consolidation remain available throughout the active cycle.
+  const canConsolidate = data.cycle?.status === "open" || data.cycle?.status === "department_review";
 
   function toggleNeed(id: number) {
     setSelectedIds((previous) => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  }
+
+  function toggleAllEndorsed() {
+    setSelectedIds((previous) => {
+      const allSelected = endorsedIds.length > 0 && endorsedIds.every((id) => previous.has(id));
+      const next = new Set(previous);
+      endorsedIds.forEach((id) => {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      });
+      return next;
+    });
   }
 
   async function review(need: AnnualSupplyNeed, decision: "return" | "endorse" | "reject") {
@@ -74,7 +93,7 @@ export function DepartmentAnnualPlanningClient({ data }: { data: DepartmentAnnua
           <div className="flex flex-col gap-1"><CardHeader title={`Department Supply Planning — ${data.department}`}/><p className="text-xs text-muted-2">Review justified faculty requirements and consolidate matching items into one departmental annual plan.</p></div>
           {data.cycle ? <Badge tone={data.cycle.status === "department_review" ? "ok" : "gold"}>AY {data.cycle.academicYear} · {pretty(data.cycle.status)}</Badge> : <Badge tone="neutral">No active department cycle</Badge>}
         </div>
-        {!data.cycle && <p className="rounded-lg bg-background p-3 text-sm text-muted-2">There is no open Department Head planning cycle. The Administrator must open an academic-year cycle and move it to Department Review.</p>}
+        {!data.cycle && <p className="rounded-lg bg-background p-3 text-sm text-muted-2">There is no active academic-year cycle. The Administrator must create an open cycle before Faculty / Staff and the Department Head can process annual supply requirements.</p>}
       </Card>
 
       {error && <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs font-medium text-critical-text">{error}</p>}
@@ -89,7 +108,7 @@ export function DepartmentAnnualPlanningClient({ data }: { data: DepartmentAnnua
               <div key={need.needId} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="flex min-w-0 flex-1 items-start gap-2">
-                    {need.status === "endorsed" && data.cycle?.status === "department_review" && <input aria-label={`Select ${need.itemName}`} type="checkbox" checked={selectedIds.has(need.needId)} onChange={() => toggleNeed(need.needId)} className="mt-1 size-4 accent-[#17174b]"/>}
+                    {need.status === "endorsed" && canConsolidate && <input aria-label={`Select ${need.itemName}`} type="checkbox" checked={selectedIds.has(need.needId)} onChange={() => toggleNeed(need.needId)} className="mt-1 size-4 accent-[#17174b]"/>}
                     <div className="flex flex-col gap-1">
                       <span className="text-sm font-semibold">{need.itemName} · {need.requestedQuantity} {need.unit}</span>
                       <span className="text-xs text-muted-2">{need.requestedBy} · {need.createdAt.slice(0, 10)} · {need.categoryName || "Uncategorized"}</span>
@@ -124,14 +143,35 @@ export function DepartmentAnnualPlanningClient({ data }: { data: DepartmentAnnua
         </Card>
       )}
 
-      {data.cycle?.status === "department_review" && !data.plan && (
+      {canConsolidate && !data.plan && (
         <Card>
           <CardHeader title="Consolidate Department Requirements"/>
           <p className="text-xs text-muted-2">Select endorsed requirements only. Matching item, specification, and unit combinations are combined, while the original faculty submissions remain linked for traceability.</p>
           {unresolved && <p className="rounded-md border border-gold-border bg-gold-bg px-3 py-2 text-xs text-gold-text">Review all submitted or returned requirements before submitting the annual departmental plan.</p>}
-          <div className="flex items-center justify-between text-xs text-muted-2"><span>{selectedEndorsed.length} endorsed requirement(s) selected</span><button className="font-semibold text-foreground" onClick={() => setSelectedIds(new Set(data.needs.filter((need) => need.status === "endorsed").map((need) => need.needId)))}>Select all endorsed</button></div>
+          <div className="flex items-center justify-between text-xs text-muted-2">
+            <span>{selectedEndorsed.length} endorsed requirement(s) selected</span>
+            <button
+              type="button"
+              aria-pressed={allEndorsedSelected}
+              disabled={endorsedIds.length === 0}
+              className="inline-flex min-h-9 items-center justify-center rounded-lg border border-[#17174b]/25 bg-[#17174b]/5 px-3 py-2 text-xs font-semibold text-[#17174b] shadow-sm transition-colors hover:cursor-pointer hover:border-[#17174b]/50 hover:bg-[#17174b]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#17174b]/30 disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={toggleAllEndorsed}
+            >
+              {allEndorsedSelected ? "Deselect all endorsed" : "Select all endorsed"}
+            </button>
+          </div>
           <textarea rows={2} value={purpose} onChange={(event) => setPurpose(event.target.value)} placeholder="Department-wide purpose or consolidation remarks (optional)" className="input h-auto resize-y py-2 text-xs"/>
-          <div className="flex justify-end"><Button onClick={createPlan} disabled={isCreating || !selectedEndorsed.length || selectedEndorsed.length !== endorsed || unresolved}><Send size={14}/>{isCreating ? "Submitting plan..." : "Submit Annual Department Plan"}</Button></div>
+          <div className="flex justify-end">
+            <Button
+              variant="dark"
+              className="h-11 min-w-[240px] justify-center gap-2 rounded-lg px-5 text-sm font-bold shadow-md transition-all hover:cursor-pointer hover:brightness-110 hover:shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#17174b]/30 disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={createPlan}
+              disabled={isCreating || !selectedEndorsed.length || selectedEndorsed.length !== endorsed || unresolved}
+            >
+              <Send size={16}/>
+              {isCreating ? "Submitting plan..." : "Submit Annual Department Plan"}
+            </Button>
+          </div>
         </Card>
       )}
 

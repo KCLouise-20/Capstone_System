@@ -18,7 +18,7 @@ export default async function AnnualSupplyPlanningPage() {
   return (
     <AppShell title="Annual Supply Planning">
       <AnnualSupplyPlanningClient
-        cycles={cycles.filter((cycle) => cycle.status === "open" && (!cycle.submissionDeadline || cycle.submissionDeadline >= todayPh()))}
+        cycles={cycles.filter((cycle) => ["open", "department_review", "supply_review"].includes(cycle.status) && (!cycle.submissionDeadline || cycle.submissionDeadline >= todayPh()))}
         needs={needs}
         inventoryItems={inventoryItems}
         categories={categories.filter((category) => category.active).map((category) => category.name)}

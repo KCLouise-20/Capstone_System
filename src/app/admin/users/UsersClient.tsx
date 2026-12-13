@@ -2,7 +2,8 @@
 
 import { useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Search, ChevronDown, Plus, Pencil, KeyRound, Trash2, UserX, UserCheck } from "lucide-react";
+import { Search, Plus, Pencil, KeyRound, Trash2, UserX, UserCheck } from "lucide-react";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Card } from "@/components/ui/Card";
 import { Badge, accountStatusTone, roleTone } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -57,9 +58,12 @@ export function UsersClient({
 
   const [search, setSearch] = useState("");
   const [role, setRole] = useState<string>("All roles");
+  const [departmentFilter, setDepartmentFilter] = useState("All departments");
+  const [statusFilter, setStatusFilter] = useState("All statuses");
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingEmail, setEditingEmail] = useState<string | null>(null);
+  const [originalDepartment, setOriginalDepartment] = useState("");
   const [form, setForm] = useState<UserFormState>(emptyForm);
   const [formError, setFormError] = useState("");
   const [resetNotice, setResetNotice] = useState("");
@@ -67,7 +71,7 @@ export function UsersClient({
   const [confirmPassword, setConfirmPassword] = useState("");
 
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const isFiltering = search.trim() !== "" || role !== "All roles";
+  const isFiltering = search.trim() !== "" || role !== "All roles" || departmentFilter !== "All departments" || statusFilter !== "All statuses";
 
   // Same call as Inventory's search/filter: client-side over just the
   // current page of `users`, not a server refetch across every user — see
@@ -83,9 +87,11 @@ export function UsersClient({
           u.email.toLowerCase().includes(q) ||
           u.department.toLowerCase().includes(q);
         const matchesRole = role === "All roles" || u.role === role;
-        return matchesSearch && matchesRole;
+        const matchesDepartment = departmentFilter === "All departments" || u.department === departmentFilter;
+        const matchesStatus = statusFilter === "All statuses" || u.status === statusFilter;
+        return matchesSearch && matchesRole && matchesDepartment && matchesStatus;
       }),
-    [users, search, role],
+    [users, search, role, departmentFilter, statusFilter],
   );
 
   function goToPage(nextPage: number) {
@@ -95,6 +101,7 @@ export function UsersClient({
 
   function openAdd() {
     setEditingEmail(null);
+    setOriginalDepartment("");
     setForm(emptyForm);
     setResetNotice("");
     setFormError("");
@@ -104,12 +111,14 @@ export function UsersClient({
   }
 
   function openEdit(user: SystemUser) {
+    const assignedDepartment = user.department === "—" ? "" : user.department;
     setEditingEmail(user.email);
+    setOriginalDepartment(assignedDepartment);
     setForm({
       fullName: user.fullName,
       email: user.email,
       role: user.role,
-      department: user.department === "—" ? "" : user.department,
+      department: assignedDepartment,
       status: user.status,
     });
     setResetNotice("");
@@ -134,12 +143,16 @@ export function UsersClient({
     }
 
     startTransition(async () => {
+      const departmentChanged = form.department.trim() !== originalDepartment.trim();
       const result = editingEmail
         ? await updateSystemUser(editingEmail, {
             fullName: form.fullName.trim(),
             email: form.email.trim(),
             role: form.role,
-            department: form.department.trim() || undefined,
+            // Do not resubmit an unchanged inactive legacy assignment. It is
+            // displayed as a disabled current value, not offered as a choice.
+            // Sending an empty string when changed still clears the assignment.
+            department: departmentChanged ? form.department.trim() : undefined,
             status: form.status,
             password: password.trim() || undefined,
           })
@@ -226,35 +239,32 @@ export function UsersClient({
     <>
       <Card>
         <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-          <div className="flex h-9.5 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3">
-            <Search size={15} strokeWidth={1.8} className="text-muted-2" />
+          <label className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3">
+            <Search size={15} strokeWidth={1.8} className="shrink-0 text-muted-2" aria-hidden="true" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search users..."
-              className="w-full bg-transparent text-[13px] outline-none placeholder:text-muted-2"
+              placeholder="Search users by name, email, or department..."
+              aria-label="Search users"
+              className="w-full min-w-0 bg-transparent text-[13px] outline-none placeholder:text-muted-2"
             />
-          </div>
-          <div className="flex items-center gap-2.5">
-            <div className="relative flex-1 sm:flex-none">
-              <select
-                value={role}
-                onChange={(e) => setRole(e.target.value)}
-                aria-label="Filter by role"
-                className="h-9.5 w-full appearance-none rounded-lg border border-border bg-surface pl-3 pr-8 text-[13px] font-medium text-[#3f3f46] outline-none"
-              >
-                {roleOptions.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown
-                size={14}
-                strokeWidth={1.8}
-                className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-2"
-              />
-            </div>
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <FilterPopover
+              fields={[
+                { key: "role", label: "Role", type: "select", options: [{ value: "All roles", label: "All roles" }, ...roleNames.map((value) => ({ value, label: value }))] },
+                { key: "department", label: "Department", type: "select", options: [{ value: "All departments", label: "All departments" }, ...departmentNames.map((value) => ({ value, label: value }))] },
+                { key: "status", label: "Account status", type: "select", options: [{ value: "All statuses", label: "All statuses" }, { value: "Active", label: "Active" }, { value: "Inactive", label: "Inactive" }] },
+              ]}
+              values={{ role, department: departmentFilter, status: statusFilter }}
+              defaults={{ role: "All roles", department: "All departments", status: "All statuses" }}
+              onApply={(next) => {
+                setRole(next.role);
+                setDepartmentFilter(next.department);
+                setStatusFilter(next.status);
+              }}
+              description="Narrow the user list by role, department, or account status."
+            />
             <Button variant="dark" onClick={openAdd} className="shrink-0">
               <Plus size={14} strokeWidth={2} />
               Add User
@@ -412,12 +422,28 @@ export function UsersClient({
                 className="input"
               >
                 <option value="">No department</option>
+                {form.department && !departmentNames.includes(form.department) && (
+                  <option value={form.department} disabled>
+                    {form.department} (Inactive or unavailable — current assignment)
+                  </option>
+                )}
                 {departmentNames.map((d) => (
                   <option key={d} value={d}>
                     {d}
                   </option>
                 ))}
               </select>
+              {form.department && !departmentNames.includes(form.department) && (
+                <p className="mt-1 text-[11px] text-muted">
+                  This is the user&apos;s existing inactive department. It is retained for historical accuracy but cannot be newly assigned.
+                  Choose an active department or select No department to change it.
+                </p>
+              )}
+              {departmentNames.length === 0 && (
+                <p className="mt-1 text-[11px] text-critical-text">
+                  No active departments are available. Existing assignments can be retained, but new assignments require an active department.
+                </p>
+              )}
             </Field>
           </div>
           <Field label="Account status">

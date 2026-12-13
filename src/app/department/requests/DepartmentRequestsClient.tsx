@@ -3,9 +3,10 @@
 import { useMemo, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ClipboardList, History, PackageCheck, Send, Users } from "lucide-react";
+import { ClipboardList, History, PackageCheck, Send, Users, Search } from "lucide-react";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Badge } from "@/components/ui/Badge";
 import { todayPh } from "@/lib/datetime";
 import { createDepartmentConsolidatedRequest } from "@/lib/supabase/mutations";
@@ -15,6 +16,9 @@ export function DepartmentRequestsClient({ data }: { data: DepartmentHeadData })
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set<number>());
+  const [requestSearch, setRequestSearch] = useState("");
+  const [requestDateFrom, setRequestDateFrom] = useState("");
+  const [requestDateTo, setRequestDateTo] = useState("");
   const [dateNeeded, setDateNeeded] = useState(() => todayPh());
   const [purpose, setPurpose] = useState("");
   const [formError, setFormError] = useState("");
@@ -37,6 +41,25 @@ export function DepartmentRequestsClient({ data }: { data: DepartmentHeadData })
     return Array.from(grouped.values()).sort((a, b) => a.itemName.localeCompare(b.itemName));
   }, [selectedRequests]);
 
+  const visibleFacultyRequests = useMemo(() => {
+    const query = requestSearch.trim().toLowerCase();
+    return data.facultyRequests.filter((request) => {
+      const matchesSearch = !query || [
+        request.refNo,
+        request.requestedBy,
+        request.purpose,
+        ...request.items.map((item) => item.itemName),
+      ].some((value) => value.toLowerCase().includes(query));
+      const requestDate = request.createdAt.slice(0, 10);
+      const matchesFrom = !requestDateFrom || requestDate >= requestDateFrom;
+      const matchesTo = !requestDateTo || requestDate <= requestDateTo;
+      return matchesSearch && matchesFrom && matchesTo;
+    });
+  }, [data.facultyRequests, requestSearch, requestDateFrom, requestDateTo]);
+
+  const allVisibleSelected = visibleFacultyRequests.length > 0 &&
+    visibleFacultyRequests.every((request) => selectedIds.has(request.releaseId));
+
   function toggleRequest(releaseId: number) {
     setSelectedIds((previous) => {
       const next = new Set(previous);
@@ -49,8 +72,15 @@ export function DepartmentRequestsClient({ data }: { data: DepartmentHeadData })
   }
 
   function toggleAll() {
-    if (selectedIds.size === data.facultyRequests.length) setSelectedIds(new Set<number>());
-    else setSelectedIds(new Set(data.facultyRequests.map((request) => request.releaseId)));
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
+      if (allVisibleSelected) {
+        visibleFacultyRequests.forEach((request) => next.delete(request.releaseId));
+      } else {
+        visibleFacultyRequests.forEach((request) => next.add(request.releaseId));
+      }
+      return next;
+    });
     setFormError("");
     setNotice("");
   }
@@ -123,16 +153,32 @@ export function DepartmentRequestsClient({ data }: { data: DepartmentHeadData })
         <CardHeader
           title={`Faculty Requests — ${data.department}`}
           action={
-            <button onClick={toggleAll} className="text-xs font-semibold text-muted hover:text-foreground">
-              {selectedIds.size === data.facultyRequests.length && data.facultyRequests.length > 0 ? "Clear selection" : "Select all"}
+            <button type="button" onClick={toggleAll} disabled={visibleFacultyRequests.length === 0} className="cursor-pointer text-xs font-semibold text-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50">
+              {allVisibleSelected ? "Deselect visible" : "Select visible"}
             </button>
           }
         />
         <p className="text-xs text-muted-2">
           Select pending faculty requests from your department. Requests already included in a consolidated request are removed from this list.
         </p>
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <label className="relative min-w-0 flex-1">
+            <Search size={14} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-2"/>
+            <input value={requestSearch} onChange={(event) => setRequestSearch(event.target.value)} placeholder="Search reference, requester, purpose, or item..." aria-label="Search faculty requests" className="input w-full pl-9"/>
+          </label>
+          <FilterPopover
+            fields={[
+              { type: "date-range", label: "Request date", fromKey: "from", toKey: "to" },
+            ]}
+            values={{ from: requestDateFrom, to: requestDateTo }}
+            defaults={{ from: "", to: "" }}
+            onApply={(next) => { setRequestDateFrom(next.from); setRequestDateTo(next.to); }}
+            description="Filter pending faculty requests by their submission date."
+          />
+        </div>
+        <p className="text-xs text-muted-2">Showing {visibleFacultyRequests.length} of {data.facultyRequests.length} pending request(s) · {selectedRequests.length} selected</p>
         <div className="flex flex-col divide-y divide-border-soft">
-          {data.facultyRequests.map((request) => (
+          {visibleFacultyRequests.map((request) => (
             <label key={request.releaseId} className="flex cursor-pointer items-start gap-3 py-3">
               <input
                 type="checkbox"
@@ -156,8 +202,12 @@ export function DepartmentRequestsClient({ data }: { data: DepartmentHeadData })
               <Badge tone="low">Pending</Badge>
             </label>
           ))}
-          {data.facultyRequests.length === 0 && (
-            <p className="py-8 text-center text-[12.5px] text-muted-2">There are no pending faculty requests available for consolidation.</p>
+          {visibleFacultyRequests.length === 0 && (
+            <p className="py-8 text-center text-[12.5px] text-muted-2">
+              {data.facultyRequests.length === 0
+                ? "There are no pending faculty requests available for consolidation."
+                : "No faculty requests match your search or date filters."}
+            </p>
           )}
         </div>
       </Card>

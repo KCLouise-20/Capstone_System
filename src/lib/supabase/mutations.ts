@@ -20,7 +20,7 @@ import { createClient as createServiceRoleClient } from "@supabase/supabase-js";
 import type { PostgrestError } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/server";
 import { todayPh } from "@/lib/datetime";
-import type { AccountStatus, UserRole, AnnualSupplyNeedInput, AnnualSupplyCycleStatus } from "@/lib/types";
+import type { AccountStatus, UserRole, AnnualSupplyNeedInput, AnnualSupplyCycleStatus, SupplementalInventoryItemOption } from "@/lib/types";
 import type { SystemSettings } from "./queries";
 
 
@@ -128,6 +128,67 @@ export interface InventoryItemInput {
   unitCost?: number;
   /** Public Storage URL from uploadItemImage(), or null to clear it. */
   imageUrl?: string | null;
+}
+
+export interface SupplementalInventoryCatalogItemInput {
+  itemName: string;
+  description?: string;
+  category: string;
+  unit: string;
+  reorderLevel?: number;
+}
+
+/**
+ * Creates a zero-stock catalog item from the Supplemental PO form. The database
+ * RPC validates permissions, active category/unit values, duplicate catalog
+ * identities, and generates the ITM code under a transaction-level lock. The
+ * existing items audit trigger records the insert. This action never changes
+ * on-hand stock; accepted deliveries remain the only stock-in path.
+ */
+export async function createSupplementalInventoryCatalogItem(
+  input: SupplementalInventoryCatalogItemInput,
+): Promise<MutationResult<SupplementalInventoryItemOption>> {
+  const itemName = input.itemName.trim();
+  const description = input.description?.trim() || null;
+  const category = input.category.trim();
+  const unit = input.unit.trim();
+  const reorderLevel = input.reorderLevel ?? 0;
+
+  if (!itemName) return { error: "Item name is required." };
+  if (itemName.length > 120) return { error: "Item name must be 120 characters or fewer." };
+  if (description && description.length > 240) return { error: "Description must be 240 characters or fewer." };
+  if (!category) return { error: "Select an active inventory category." };
+  if (!unit) return { error: "Select a unit of measure." };
+  if (!Number.isInteger(reorderLevel) || reorderLevel < 0) {
+    return { error: "Reorder level must be a non-negative whole number." };
+  }
+
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("create_supplemental_inventory_catalog_item", {
+    p_item_name: itemName,
+    p_description: description,
+    p_category: category,
+    p_unit: unit,
+    p_reorder_level: reorderLevel,
+  });
+
+  if (error) return { error: friendlyMutationError(error) };
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row?.item_id || !row?.item_code) {
+    return { error: "The database did not return the registered item. Refresh Inventory and verify the record before retrying." };
+  }
+
+  return {
+    data: {
+      itemId: Number(row.item_id),
+      itemCode: String(row.item_code),
+      itemName: String(row.item_name),
+      description: row.description == null ? null : String(row.description),
+      unit: String(row.unit),
+      stockQuantity: Number(row.stock_quantity ?? 0),
+      unitCost: row.unit_cost == null ? null : Number(row.unit_cost),
+    },
+  };
 }
 
 /** Backs the "Add item" modal on src/app/inventory/page.tsx. */
@@ -304,141 +365,326 @@ export async function deleteInventoryItem(itemCode: string): Promise<MutationRes
 }
 
 // ---------------------------------------------------------------------
-// Delivery mutations
+// Purchase Orders and Delivery Receiving workflow
 // ---------------------------------------------------------------------
 
-export interface DeliveryLineInput {
-  itemName: string;
-  qty: number;
+export interface SupplierInput {
+  supplierId?: number;
+  supplierName: string;
+  contactPerson?: string;
+  email?: string;
+  phone?: string;
+  address?: string;
+  tin?: string;
+  notes?: string;
+  isActive?: boolean;
+}
+
+export interface PurchaseOrderLineInput {
+  planItemId: number;
+  quantity: number;
   unitCost: number;
-  annualPlanItemId?: number | null;
 }
 
-export interface RecordDeliveryInput {
-  refNo: string;
-  poNumber?: string;
-  date: string; // yyyy-mm-dd
-  supplier: string;
-  receivedBy?: string; // users.id (uuid); defaults to the signed-in officer
+export interface CreatePurchaseOrdersInput {
+  cycleId: number;
+  orderDate: string;
   remarks?: string;
-  items: DeliveryLineInput[];
+  groups: { supplierId: number; items: PurchaseOrderLineInput[] }[];
 }
 
-/**
- * Inserts deliveries then delivery_items as two plain REST calls rather
- * than wrapping both in a Postgres RPC. Considered an RPC for atomicity,
- * but: (a) the delivery_items insert is a single multi-row INSERT
- * statement, which Postgres already runs atomically — it can't leave a
- * half-written set of line items behind; the only failure modes are "zero
- * line items inserted" or "all of them did"; and (b) an extra RPC is a
- * bigger surface to keep in sync than a compensating delete on the rare
- * failure path below. If delivery_items fails outright, the just-inserted
- * deliveries header is deleted so no delivery-with-no-items record is
- * left behind.
- */
-export async function recordDelivery(input: RecordDeliveryInput): Promise<MutationResult> {
-  const refNo = input.refNo.trim();
-  const supplier = input.supplier.trim();
-  if (!refNo || !supplier || input.items.length === 0) {
-    return { error: "Supplier, reference number, and at least one delivery item are required." };
+export interface CreatedPurchaseOrder {
+  purchaseOrderId: number;
+  poNumber: string;
+  supplierId: number;
+}
+
+export interface CreateSupplementalPurchaseOrderInput {
+  supplierId: number;
+  orderDate: string;
+  procurementReference: string;
+  reason: string;
+  remarks?: string;
+  items: { itemId: number; quantity: number; unitCost: number }[];
+}
+
+export async function createSupplementalPurchaseOrder(
+  input: CreateSupplementalPurchaseOrderInput,
+): Promise<MutationResult<CreatedPurchaseOrder>> {
+  if (!Number.isInteger(input.supplierId) || input.supplierId <= 0) {
+    return { error: "Select an active supplier." };
   }
-  if (input.items.some((line) => !Number.isInteger(line.qty) || line.qty <= 0)) {
-    return { error: "Delivery quantities must be whole numbers greater than zero." };
+  if (!input.procurementReference.trim()) {
+    return { error: "A procurement reference or authorization number is required." };
   }
-  if (input.items.some((line) => !Number.isFinite(line.unitCost) || line.unitCost <= 0)) {
-    return { error: "Every delivery item must have a unit cost greater than ₱0.00. Zero or blank prices are not allowed." };
+  if (!input.reason.trim()) {
+    return { error: "Explain why this purchase was not included in the Annual Supply Plan." };
   }
-  if (input.items.some((line) => line.annualPlanItemId != null && (!Number.isInteger(line.annualPlanItemId) || line.annualPlanItemId <= 0))) {
-    return { error: "An invalid annual supply plan line was selected." };
+  if (!input.items.length) return { error: "Add at least one inventory item to the supplemental Purchase Order." };
+
+  const seenItems = new Set<number>();
+  for (const line of input.items) {
+    if (!Number.isInteger(line.itemId) || line.itemId <= 0) {
+      return { error: "Every supplemental line must reference a valid inventory item." };
+    }
+    if (seenItems.has(line.itemId)) {
+      return { error: "Each inventory item may appear only once in a supplemental Purchase Order." };
+    }
+    seenItems.add(line.itemId);
+    if (!Number.isInteger(line.quantity) || line.quantity <= 0 || !Number.isFinite(line.unitCost) || line.unitCost < 0) {
+      return { error: "Supplemental quantities must be positive whole numbers and unit costs cannot be negative." };
+    }
   }
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const { data, error } = await supabase.rpc("create_supplemental_purchase_order", {
+    p_supplier_id: input.supplierId,
+    p_items: input.items.map((line) => ({
+      item_id: line.itemId,
+      quantity: line.quantity,
+      unit_cost: line.unitCost,
+    })),
+    p_order_date: input.orderDate || null,
+    p_procurement_reference: input.procurementReference.trim(),
+    p_reason: input.reason.trim(),
+    p_remarks: input.remarks?.trim() || null,
+  });
 
-  const receivedById = input.receivedBy ?? user?.id ?? null;
-  // Snapshot the receiver's name/email at the moment of this delivery (see
-  // migration 24) — looked up fresh rather than trusting `user`'s own auth
-  // metadata, since input.receivedBy can name someone other than the
-  // signed-in caller.
-  const receiver = receivedById
-    ? (
-        await supabase.from("users").select("full_name, email").eq("id", receivedById).maybeSingle<{
-          full_name: string;
-          email: string;
-        }>()
-      ).data
-    : null;
-
-  const { data: delivery, error: deliveryError } = await supabase
-    .from("deliveries")
-    .insert({
-      ref_no: refNo,
-      po_number: input.poNumber?.trim() || null,
-      delivery_date: input.date,
-      supplier,
-      received_by: receivedById,
-      received_by_name: receiver?.full_name ?? null,
-      received_by_email: receiver?.email ?? null,
-      remarks: input.remarks?.trim() || null,
-    })
-    .select("delivery_id")
-    .single<{ delivery_id: number }>();
-
-  if (deliveryError || !delivery) {
-    return { error: deliveryError ? friendlyMutationError(deliveryError) : "Could not record this delivery." };
+  if (error) return { error: friendlyMutationError(error) };
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row?.purchase_order_id || !row?.po_number) {
+    return { error: "The database did not return the new supplemental Purchase Order. Refresh the page and verify the record before retrying." };
   }
 
-  const itemIds = await resolveItemIdsByName(
-    supabase,
-    input.items.map((line) => line.itemName),
-  );
-  const lineRows = input.items.map((line) => ({
-    delivery_id: delivery.delivery_id,
-    item_id: itemIds.get(line.itemName)?.id,
-    quantity: line.qty,
-    unit_cost: line.unitCost,
-    annual_supply_plan_item_id: line.annualPlanItemId ?? null,
-  }));
+  return {
+    data: {
+      purchaseOrderId: Number(row.purchase_order_id),
+      poNumber: String(row.po_number),
+      supplierId: input.supplierId,
+    },
+  };
+}
 
-  if (lineRows.some((row) => !row.item_id)) {
-    await supabase.from("deliveries").delete().eq("delivery_id", delivery.delivery_id);
-    return { error: "One or more selected items could not be found." };
+export async function saveSupplier(input: SupplierInput): Promise<MutationResult<{ supplierId: number }>> {
+  const supplierName = input.supplierName.trim();
+  if (!supplierName) return { error: "Supplier name is required." };
+  const supabase = await createClient();
+  const payload = {
+    supplier_name: supplierName,
+    contact_person: input.contactPerson?.trim() || null,
+    email: input.email?.trim() || null,
+    phone: input.phone?.trim() || null,
+    address: input.address?.trim() || null,
+    tin: input.tin?.trim() || null,
+    notes: input.notes?.trim() || null,
+    is_active: input.isActive ?? true,
+  };
+
+  if (input.supplierId) {
+    const { data, error } = await supabase
+      .from("suppliers")
+      .update(payload)
+      .eq("supplier_id", input.supplierId)
+      .select("supplier_id")
+      .single<{ supplier_id: number }>();
+    if (error || !data) return { error: error ? friendlyMutationError(error) : "Supplier was not updated." };
+    return { data: { supplierId: Number(data.supplier_id) } };
   }
 
-  const { error: itemsError } = await supabase
-    .from("delivery_items")
-    .insert(lineRows as { delivery_id: number; item_id: number; quantity: number; unit_cost: number; annual_supply_plan_item_id: number | null }[]);
+  const { data, error } = await supabase
+    .from("suppliers")
+    .insert(payload)
+    .select("supplier_id")
+    .single<{ supplier_id: number }>();
+  if (error || !data) return { error: error ? friendlyMutationError(error) : "Supplier was not created." };
+  return { data: { supplierId: Number(data.supplier_id) } };
+}
 
-  if (itemsError) {
-    await supabase.from("deliveries").delete().eq("delivery_id", delivery.delivery_id);
-    return { error: friendlyMutationError(itemsError) };
-  }
-  const costsByName = new Map(input.items.map((l) => [l.itemName, l.unitCost]));
-  for (const [itemName, unitCost] of costsByName) {
-    const itemId = itemIds.get(itemName)?.id;
-    if (!itemId || unitCost == null) continue;
-
-    const { data: current } = await supabase
-      .from("items")
-      .select("unit_cost")
-      .eq("item_id", itemId)
-      .maybeSingle<{ unit_cost: number }>();
-    if (!current) continue;
-
-    const oldCost = Number(current.unit_cost ?? 0);
-    const newCost = Number(unitCost);
-    const averaged = oldCost > 0 ? (oldCost + newCost) / 2 : newCost;
-
-    const { error: costError } = await supabase
-      .from("items")
-      .update({ unit_cost: Math.round(averaged * 100) / 100 })
-      .eq("item_id", itemId);
-    if (costError) console.error("Could not update item unit cost", costError);
+/**
+ * The database function creates one PO per supplier. Each call is atomic;
+ * groups are sent sequentially so the UI can report exactly which supplier
+ * orders were created if a later supplier group fails validation.
+ */
+export async function createPurchaseOrders(
+  input: CreatePurchaseOrdersInput,
+): Promise<MutationResult<{ purchaseOrders: CreatedPurchaseOrder[] }>> {
+  if (!Number.isInteger(input.cycleId) || input.cycleId <= 0) return { error: "Select a valid annual supply cycle." };
+  if (!input.groups.length) return { error: "Assign at least one approved item to a supplier." };
+  for (const group of input.groups) {
+    if (!Number.isInteger(group.supplierId) || group.supplierId <= 0 || !group.items.length) {
+      return { error: "Every supplier group must contain a valid supplier and at least one item." };
+    }
+    if (group.items.some((line) => !Number.isInteger(line.planItemId) || line.planItemId <= 0 || !Number.isInteger(line.quantity) || line.quantity <= 0 || !Number.isFinite(line.unitCost) || line.unitCost < 0)) {
+      return { error: "Purchase Order quantities must be positive whole numbers and unit costs cannot be negative." };
+    }
   }
 
-  return {};
+  const supabase = await createClient();
+  const created: CreatedPurchaseOrder[] = [];
+  for (const group of input.groups) {
+    const { data, error } = await supabase.rpc("create_purchase_order", {
+      p_cycle_id: input.cycleId,
+      p_supplier_id: group.supplierId,
+      p_items: group.items.map((line) => ({
+        plan_item_id: line.planItemId,
+        quantity: line.quantity,
+        unit_cost: line.unitCost,
+      })),
+      p_order_date: input.orderDate || null,
+      p_remarks: input.remarks?.trim() || null,
+    });
+    if (error) {
+      const message = friendlyMutationError(error);
+      return {
+        error: created.length
+          ? `${message} ${created.length} Purchase Order(s) were already created successfully: ${created.map((po) => po.poNumber).join(", ")}. Refresh the page before retrying.`
+          : message,
+        data: { purchaseOrders: created },
+      };
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row?.purchase_order_id || !row?.po_number) {
+      return {
+        error: "The database created a response without a Purchase Order number. Refresh the page and verify the created records before retrying.",
+        data: { purchaseOrders: created },
+      };
+    }
+    created.push({
+      purchaseOrderId: Number(row.purchase_order_id),
+      poNumber: String(row.po_number),
+      supplierId: group.supplierId,
+    });
+  }
+  return { data: { purchaseOrders: created } };
+}
+
+export interface CreateDeliveryReceiptInput {
+  purchaseOrderId: number;
+  deliveryDate: string;
+  invoiceDrNumber?: string;
+  warehouseLocation?: string;
+  remarks?: string;
+  items: {
+    purchaseOrderItemId: number;
+    supplierOfferName?: string;
+    deliveredQuantity: number;
+    unitCost: number;
+  }[];
+}
+
+export async function createDeliveryReceipt(
+  input: CreateDeliveryReceiptInput,
+): Promise<MutationResult<{ deliveryId: number; refNo: string }>> {
+  if (!Number.isInteger(input.purchaseOrderId) || input.purchaseOrderId <= 0) return { error: "Select a valid Purchase Order." };
+  if (!input.deliveryDate) return { error: "Delivery date is required." };
+  if (!input.items.length) return { error: "Enter at least one delivered item." };
+  if (input.items.some((line) => !Number.isInteger(line.purchaseOrderItemId) || line.purchaseOrderItemId <= 0 || !Number.isInteger(line.deliveredQuantity) || line.deliveredQuantity <= 0 || !Number.isFinite(line.unitCost) || line.unitCost <= 0)) {
+    return { error: "Delivered quantities must be positive whole numbers and every actual unit cost must be greater than zero." };
+  }
+
+  const supabase = await createClient();
+  const refNo = `DR-${input.deliveryDate.slice(0, 4)}-${randomUUID().slice(0, 8).toUpperCase()}`;
+  const { data, error } = await supabase.rpc("create_purchase_order_delivery_receipt", {
+    p_purchase_order_id: input.purchaseOrderId,
+    p_ref_no: refNo,
+    p_delivery_date: input.deliveryDate,
+    p_invoice_dr_number: input.invoiceDrNumber?.trim() || null,
+    p_warehouse_location: input.warehouseLocation?.trim() || "USTP-Villanueva",
+    p_items: input.items.map((line) => ({
+      purchase_order_item_id: line.purchaseOrderItemId,
+      supplier_offer_name: line.supplierOfferName?.trim() || null,
+      delivered_quantity: line.deliveredQuantity,
+      unit_cost: line.unitCost,
+    })),
+    p_remarks: input.remarks?.trim() || null,
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return { data: { deliveryId: Number(data), refNo } };
+}
+
+export async function submitDeliveryReceiptForInspection(deliveryId: number): Promise<MutationResult> {
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("submit_delivery_receipt_for_inspection", { p_delivery_id: deliveryId });
+  return error ? { error: friendlyMutationError(error) } : {};
+}
+
+export interface RecordDeliveryInspectionInput {
+  deliveryId: number;
+  inspectionDate: string;
+  inspectorName: string;
+  inspectorDesignation?: string;
+  referenceNumber?: string;
+  remarks?: string;
+  results: { receiptItemId: number; acceptedQuantity: number; rejectedQuantity: number }[];
+}
+
+export async function recordDeliveryInspection(input: RecordDeliveryInspectionInput): Promise<MutationResult<{ status: string }>> {
+  if (!input.inspectorName.trim() || !input.inspectionDate) return { error: "Inspector name and inspection date are required." };
+  if (!input.results.length || input.results.some((line) => !Number.isInteger(line.acceptedQuantity) || line.acceptedQuantity < 0 || !Number.isInteger(line.rejectedQuantity) || line.rejectedQuantity < 0)) {
+    return { error: "Inspection quantities must be whole numbers and cannot be negative." };
+  }
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("record_delivery_inspection", {
+    p_delivery_id: input.deliveryId,
+    p_inspection_date: input.inspectionDate,
+    p_inspector_name: input.inspectorName.trim(),
+    p_inspector_designation: input.inspectorDesignation?.trim() || null,
+    p_reference_number: input.referenceNumber?.trim() || null,
+    p_remarks: input.remarks?.trim() || null,
+    p_results: input.results.map((line) => ({
+      receipt_item_id: line.receiptItemId,
+      accepted_quantity: line.acceptedQuantity,
+      rejected_quantity: line.rejectedQuantity,
+    })),
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return { data: { status: String(data) } };
+}
+
+export async function finalizeDeliveryAcceptance(deliveryId: number): Promise<MutationResult<{ purchaseOrderStatus: string }>> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("finalize_delivery_acceptance", { p_delivery_id: deliveryId });
+  if (error) return { error: friendlyMutationError(error) };
+  return { data: { purchaseOrderStatus: String(data) } };
+}
+
+export async function waivePurchaseOrderItemBalance(
+  purchaseOrderItemId: number,
+  quantity: number,
+  reason: string,
+): Promise<MutationResult<{ waiverId: number }>> {
+  if (!Number.isInteger(quantity) || quantity <= 0) return { error: "Waived quantity must be a positive whole number." };
+  if (!reason.trim()) return { error: "A reason is required for an official waiver." };
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("waive_purchase_order_item_balance", {
+    p_purchase_order_item_id: purchaseOrderItemId,
+    p_quantity: quantity,
+    p_reason: reason.trim(),
+  });
+  if (error) return { error: friendlyMutationError(error) };
+  return { data: { waiverId: Number(data) } };
+}
+
+export async function voidDeliveryReceipt(deliveryId: number, reason: string): Promise<MutationResult> {
+  if (!reason.trim()) return { error: "A reason is required to void a receiving record." };
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("void_delivery_receipt", { p_delivery_id: deliveryId, p_reason: reason.trim() });
+  return error ? { error: friendlyMutationError(error) } : {};
+}
+
+export async function reverseAcceptedDelivery(deliveryId: number, reason: string): Promise<MutationResult<{ reversalId: number }>> {
+  if (!reason.trim()) return { error: "A reason is required to reverse an accepted delivery." };
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("reverse_accepted_delivery", { p_delivery_id: deliveryId, p_reason: reason.trim() });
+  if (error) return { error: friendlyMutationError(error) };
+  return { data: { reversalId: Number(data) } };
+}
+
+export async function cancelPurchaseOrder(purchaseOrderId: number, reason: string): Promise<MutationResult> {
+  if (!reason.trim()) return { error: "A reason is required to cancel a Purchase Order." };
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("cancel_purchase_order", { p_purchase_order_id: purchaseOrderId, p_reason: reason.trim() });
+  return error ? { error: friendlyMutationError(error) } : {};
 }
 
 // ---------------------------------------------------------------------
@@ -511,6 +757,7 @@ async function insertReleaseRequest(
   if (status === "pending" && input.items.length === 0) {
     return { error: "Add at least one item before submitting." };
   }
+  
   if (input.items.some((line) => !Number.isInteger(line.qty) || line.qty <= 0)) {
     return { error: "Requested quantities must be whole numbers greater than zero." };
   }
@@ -530,6 +777,7 @@ async function insertReleaseRequest(
   if (input.items.some((line) => !itemIds.has(line.itemName))) {
     return { error: "One or more selected items could not be found." };
   }
+  
 
   const refNo = await nextReleaseRefNumber(supabase, refPrefix, refPad);
 
@@ -543,6 +791,25 @@ async function insertReleaseRequest(
   const department = lockDepartmentToSelf
     ? await currentUserDepartment(supabase, user.id)
     : input.department?.trim() || null;
+
+  if (!department) {
+    return { error: "Select an active department before submitting this RIS." };
+  }
+
+  const { data: activeDepartment, error: departmentError } = await supabase
+    .from("departments")
+    .select("dept_name, status")
+    .eq("dept_name", department)
+    .maybeSingle<{ dept_name: string; status: string }>();
+
+  if (departmentError) {
+    return { error: friendlyMutationError(departmentError) };
+  }
+  if (!activeDepartment || String(activeDepartment.status).toLowerCase() !== "active") {
+    return {
+      error: "This department is inactive or no longer available. Refresh and select an active department.",
+    };
+  }
 
   // Snapshot the requester's name/email at submission time (migration 24)
   // — looked up fresh from public.users rather than trusting auth
@@ -650,10 +917,25 @@ export async function submitDraftRequest(risNumber: string): Promise<MutationRes
   const supabase = await createClient();
   const { data: release } = await supabase
     .from("releases")
-    .select("release_id")
+    .select("release_id, department")
     .eq("ris_number", risNumber)
-    .maybeSingle<{ release_id: number }>();
+    .maybeSingle<{ release_id: number; department: string | null }>();
   if (!release) return { error: "Request not found." };
+
+  if (!release.department) {
+    return { error: "This RIS has no department assigned. Assign an active department before submitting." };
+  }
+
+  const { data: activeDepartment, error: departmentError } = await supabase
+    .from("departments")
+    .select("dept_name, status")
+    .eq("dept_name", release.department)
+    .maybeSingle<{ dept_name: string; status: string }>();
+
+  if (departmentError) return { error: friendlyMutationError(departmentError) };
+  if (!activeDepartment || String(activeDepartment.status).toLowerCase() !== "active") {
+    return { error: "This department is inactive. The draft cannot be submitted until an active department is assigned." };
+  }
 
   const { count } = await supabase
     .from("release_items")
@@ -1034,6 +1316,20 @@ export async function createSystemUser(input: CreateSystemUserInput): Promise<Mu
   const roleName = toDbRoleName(input.role);
   const status: "active" | "inactive" = input.status === "Inactive" ? "inactive" : "active";
   const department = input.department?.trim() || null;
+
+  if (department) {
+    const { data: activeDepartment, error: departmentError } = await admin
+      .from("departments")
+      .select("dept_name, status")
+      .eq("dept_name", department)
+      .maybeSingle<{ dept_name: string; status: string }>();
+
+    if (departmentError) return { error: friendlyMutationError(departmentError) };
+    if (!activeDepartment || String(activeDepartment.status).toLowerCase() !== "active") {
+      return { error: "This department is inactive or no longer available. Choose an active department." };
+    }
+  }
+
   const adminSetPassword = input.password?.trim();
   // Random, never surfaced anywhere, when the Admin didn't set one directly
   // — the account is unusable until the reset-password email below lets
@@ -1101,6 +1397,17 @@ export async function updateSystemUser(
     if (!trimmed) {
       patch.department_id = null;
     } else {
+      const { data: activeDepartment, error: departmentError } = await supabase
+        .from("departments")
+        .select("dept_name, status")
+        .eq("dept_name", trimmed)
+        .maybeSingle<{ dept_name: string; status: string }>();
+
+      if (departmentError) return { error: friendlyMutationError(departmentError) };
+      if (!activeDepartment || String(activeDepartment.status).toLowerCase() !== "active") {
+        return { error: "This department is inactive or no longer available. Choose an active department." };
+      }
+
       const departmentId = await resolveDepartmentId(supabase, trimmed);
       if (departmentId === null) return { error: `Unknown department "${trimmed}".` };
       patch.department_id = departmentId;
@@ -1477,102 +1784,149 @@ export interface AnnualSupplyCycleInput {
   submissionDeadline?: string;
 }
 
-async function currentRoleName(supabase: ServerSupabaseClient): Promise<string | null> {
+async function currentRoleAccess(supabase: ServerSupabaseClient): Promise<{
+  roleName: string | null;
+  active: boolean;
+  permissions: Record<string, boolean>;
+}> {
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
+  if (!user) return { roleName: null, active: false, permissions: {} };
   const { data } = await supabase
     .from("users")
-    .select("roles(name)")
+    .select("status, roles(name, role_permissions(permission_key, allowed))")
     .eq("id", user.id)
-    .maybeSingle<{ roles: { name: string } | null }>();
-  return data?.roles?.name ?? null;
+    .maybeSingle<{
+      status: string;
+      roles: { name: string; role_permissions: { permission_key: string; allowed: boolean }[] } | null;
+    }>();
+  return {
+    roleName: data?.roles?.name ?? null,
+    active: String(data?.status ?? "").toLowerCase() === "active",
+    permissions: Object.fromEntries((data?.roles?.role_permissions ?? []).map((row) => [row.permission_key, row.allowed])),
+  };
 }
 
-/** Creates a draft academic-year cycle. Only the System Administrator can open it. */
+function isValidAcademicCycleDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/** Creates and immediately activates an academic-year cycle. Only Admin can create it. */
 export async function createAnnualSupplyCycle(input: AnnualSupplyCycleInput): Promise<MutationResult> {
   const academicYear = input.academicYear.trim();
   if (!/^\d{4}-\d{4}$/.test(academicYear)) return { error: "Use the academic-year format YYYY-YYYY." };
   const [startYear, endYear] = academicYear.split("-").map(Number);
   if (endYear !== startYear + 1) return { error: "The academic year must cover two consecutive calendar years." };
-  if (!input.startsOn || !input.endsOn || input.endsOn <= input.startsOn) {
-    return { error: "Enter a valid start date and an end date after the start date." };
+  if (!isValidAcademicCycleDate(input.startsOn) || !isValidAcademicCycleDate(input.endsOn)) {
+    return { error: "Enter valid academic-year start and end dates." };
   }
-  if (input.submissionDeadline && (input.submissionDeadline < input.startsOn || input.submissionDeadline > input.endsOn)) {
+  if (Number(input.startsOn.slice(0, 4)) !== startYear) {
+    return { error: `The academic-year start date must fall within ${startYear}.` };
+  }
+  if (Number(input.endsOn.slice(0, 4)) !== endYear) {
+    return { error: `The academic-year end date must fall within ${endYear}.` };
+  }
+  if (input.endsOn <= input.startsOn) {
+    return { error: "The academic-year end date must be later than its start date." };
+  }
+  if (input.submissionDeadline && (
+    !isValidAcademicCycleDate(input.submissionDeadline) ||
+    input.submissionDeadline < input.startsOn ||
+    input.submissionDeadline > input.endsOn
+  )) {
     return { error: "The submission deadline must fall within the academic-year dates." };
   }
 
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user || (await currentRoleName(supabase)) !== "Admin") return { error: "Only the System Administrator can create an academic-year cycle." };
+  const access = await currentRoleAccess(supabase);
+  if (!user || !access.active || access.roleName !== "Admin") {
+    return { error: "Only an active System Administrator can create an academic-year cycle." };
+  }
+
+  const { count, error: activeCycleError } = await supabase
+    .from("annual_supply_cycles")
+    .select("cycle_id", { count: "exact", head: true })
+    .in("status", ["open", "department_review", "supply_review"]);
+  if (activeCycleError) return { error: friendlyMutationError(activeCycleError) };
+  if ((count ?? 0) > 0) {
+    return { error: "An academic-year planning cycle is already active. Finalize it before creating another cycle." };
+  }
 
   const { error } = await supabase.from("annual_supply_cycles").insert({
     academic_year: academicYear,
     starts_on: input.startsOn,
     ends_on: input.endsOn,
     submission_deadline: input.submissionDeadline || null,
-    status: "draft",
+    status: "open",
     created_by: user.id,
   });
   if (error) return { error: friendlyMutationError(error) };
   return {};
 }
 
-/** Advances an academic-year cycle one stage at a time; never rewrites or deletes prior-year records. */
+/**
+ * The Faculty, Department Head, and Supply Office workflows run concurrently
+ * while the cycle is open. The only active-cycle transition is finalization.
+ * The finalized-to-closed transition remains available to Admin for archiving.
+ */
 export async function advanceAnnualSupplyCycle(
   cycleId: number,
   nextStatus: AnnualSupplyCycleStatus,
 ): Promise<MutationResult> {
   if (!Number.isInteger(cycleId) || cycleId <= 0) return { error: "Invalid academic-year cycle." };
-  const transitions: Record<AnnualSupplyCycleStatus, AnnualSupplyCycleStatus | null> = {
-    draft: "open",
-    open: "department_review",
-    department_review: "supply_review",
-    supply_review: "finalized",
-    finalized: "closed",
-    closed: null,
-  };
   const supabase = await createClient();
-  if ((await currentRoleName(supabase)) !== "Admin") return { error: "Only the System Administrator can change the planning stage." };
+  const { data: { user } } = await supabase.auth.getUser();
+  const access = await currentRoleAccess(supabase);
+  if (!user || !access.active) return { error: "You must be signed in with an active account." };
 
-  const { data: cycle } = await supabase
+  const { data: cycle, error: cycleError } = await supabase
     .from("annual_supply_cycles")
     .select("status")
     .eq("cycle_id", cycleId)
     .maybeSingle<{ status: AnnualSupplyCycleStatus }>();
+  if (cycleError) return { error: friendlyMutationError(cycleError) };
   if (!cycle) return { error: "Academic-year cycle not found." };
-  if (transitions[cycle.status] !== nextStatus) return { error: "The planning cycle can only move to its next stage." };
 
-  if (nextStatus === "open") {
-    const { count } = await supabase
+  if (nextStatus === "finalized" && ["open", "department_review", "supply_review"].includes(cycle.status)) {
+    if (!(access.roleName === "Admin" || access.permissions["Review annual supply plans"] === true)) {
+      return { error: "Only the Admin or an authorized Supply Officer can finalize the academic-year cycle." };
+    }
+    const { error } = await supabase.rpc("annual_supply_finalize_cycle", { p_cycle_id: cycleId });
+    if (error) return { error: friendlyMutationError(error) };
+    return {};
+  }
+
+  // Legacy Draft records can still be activated by Admin; newly created cycles start Open.
+  if (cycle.status === "draft" && nextStatus === "open" && access.roleName === "Admin") {
+    const { count, error } = await supabase
       .from("annual_supply_cycles")
       .select("cycle_id", { count: "exact", head: true })
       .in("status", ["open", "department_review", "supply_review"]);
-    if ((count ?? 0) > 0) return { error: "Another academic-year planning cycle is still active. Move it to Finalized or Closed before opening a new cycle." };
-  }
-  if (nextStatus === "supply_review") {
-    const { count } = await supabase
-      .from("annual_supply_needs")
-      .select("need_id", { count: "exact", head: true })
+    if (error) return { error: friendlyMutationError(error) };
+    if ((count ?? 0) > 0) return { error: "Another academic-year planning cycle is already active." };
+    const { error: updateError } = await supabase
+      .from("annual_supply_cycles")
+      .update({ status: "open", updated_at: new Date().toISOString() })
       .eq("cycle_id", cycleId)
-      .in("status", ["submitted", "returned", "endorsed"]);
-    if ((count ?? 0) > 0) return { error: "Resolve all submitted, returned, and endorsed requirements into departmental plans before opening Supply Office review." };
-  }
-  if (nextStatus === "finalized") {
-    const { count } = await supabase
-      .from("department_supply_plans")
-      .select("plan_id", { count: "exact", head: true })
-      .eq("cycle_id", cycleId)
-      .eq("status", "submitted");
-    if ((count ?? 0) > 0) return { error: "Every submitted departmental plan must be reviewed and finalized before closing Supply Office review." };
+      .eq("status", "draft");
+    if (updateError) return { error: friendlyMutationError(updateError) };
+    return {};
   }
 
-  const { error } = await supabase
-    .from("annual_supply_cycles")
-    .update({ status: nextStatus, updated_at: new Date().toISOString() })
-    .eq("cycle_id", cycleId)
-    .eq("status", cycle.status);
-  if (error) return { error: friendlyMutationError(error) };
-  return {};
+  // Archiving remains an Admin-only action after the cycle has been finalized.
+  if (cycle.status === "finalized" && nextStatus === "closed" && access.roleName === "Admin") {
+    const { error } = await supabase
+      .from("annual_supply_cycles")
+      .update({ status: "closed", updated_at: new Date().toISOString() })
+      .eq("cycle_id", cycleId)
+      .eq("status", "finalized");
+    if (error) return { error: friendlyMutationError(error) };
+    return {};
+  }
+
+  return { error: "This planning cycle action is not available for its current status." };
 }
 
 /** Faculty/Staff submission. Department and requester identity are always taken from the authenticated profile. */
@@ -1603,12 +1957,23 @@ export async function submitAnnualSupplyNeed(input: AnnualSupplyNeedInput): Prom
     return { error: "Only Faculty / Staff accounts can submit annual supply requirements." };
   }
 
+  const { data: activeDepartment, error: departmentError } = await supabase
+    .from("departments")
+    .select("dept_id, status")
+    .eq("dept_id", profile.department_id)
+    .maybeSingle<{ dept_id: number; status: string }>();
+
+  if (departmentError) return { error: friendlyMutationError(departmentError) };
+  if (!activeDepartment || String(activeDepartment.status).toLowerCase() !== "active") {
+    return { error: "Your assigned department is inactive. Contact the System Administrator before submitting an annual supply requirement." };
+  }
+
   const { data: cycle } = await supabase
     .from("annual_supply_cycles")
     .select("status, submission_deadline")
     .eq("cycle_id", input.cycleId)
     .maybeSingle<{ status: string; submission_deadline: string | null }>();
-  if (!cycle || cycle.status !== "open") return { error: "This academic-year cycle is not accepting submissions." };
+  if (!cycle || !["open", "department_review", "supply_review"].includes(cycle.status)) return { error: "This academic-year cycle is not accepting submissions." };
   if (cycle.submission_deadline && cycle.submission_deadline < todayPh()) {
     return { error: "The submission deadline for this academic year has passed." };
   }
@@ -1654,6 +2019,15 @@ export async function reviseAnnualSupplyNeed(
   if (input.priority !== "normal" && !input.priorityJustification.trim()) return { error: "Explain the High or Critical priority." };
 
   const supabase = await createClient();
+  const { data: cycle } = await supabase
+    .from("annual_supply_cycles")
+    .select("status, submission_deadline")
+    .eq("cycle_id", input.cycleId)
+    .maybeSingle<{ status: string; submission_deadline: string | null }>();
+  if (!cycle || !["open", "department_review", "supply_review"].includes(cycle.status)) return { error: "This academic-year cycle is no longer accepting revisions." };
+  if (cycle.submission_deadline && cycle.submission_deadline < todayPh()) {
+    return { error: "The submission deadline has passed. This academic-year cycle is now read-only." };
+  }
   if (input.itemId !== null) {
     const { data: item } = await supabase.from("items").select("item_name, unit").eq("item_id", input.itemId).maybeSingle<{ item_name: string; unit: string }>();
     if (!item || item.item_name !== input.itemName.trim() || item.unit !== input.unit.trim()) {

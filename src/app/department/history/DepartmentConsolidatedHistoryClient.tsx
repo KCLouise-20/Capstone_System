@@ -3,9 +3,10 @@
 import { useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { History, Search } from "lucide-react";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Badge, requestStatusTone } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
-import { Card, CardHeader } from "@/components/ui/Card";
+import { Card } from "@/components/ui/Card";
 import { recordDepartmentDistribution } from "@/lib/supabase/mutations";
 import type { DepartmentConsolidatedRequest } from "@/lib/types";
 
@@ -123,34 +124,46 @@ export function DepartmentConsolidatedHistoryClient({
       {notice && <p role="status" className="rounded-lg border border-ok-border bg-ok-bg px-3 py-2 text-[12.5px] font-medium text-ok-text">{notice}</p>}
 
       <Card>
-        <CardHeader title="History Filters" />
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-5">
-          <label className="flex min-w-0 flex-col gap-1 text-[10.5px] font-semibold text-muted-2">
-            <span className="h-3.5 leading-3.5">Search</span>
-            <div className="flex h-9.5 min-w-0 items-center gap-2 rounded-lg border border-border bg-background px-3">
-              <Search size={14} className="shrink-0 text-muted-2" />
-              <input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search DREQ / faculty..."
-                aria-label="Search consolidated requests by DREQ or faculty"
-                className="w-full min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-2"
-              />
-            </div>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <label className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3">
+            <Search size={15} className="shrink-0 text-muted-2" aria-hidden="true" />
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search DREQ, RIS, purpose, or faculty..."
+              aria-label="Search consolidated requests"
+              className="w-full min-w-0 bg-transparent text-[13px] outline-none placeholder:text-muted-2"
+            />
           </label>
-          <FilterSelect label="Request status" value={statusFilter} options={statusOptions} onChange={setStatusFilter} />
-          <FilterSelect label="Distribution" value={distributionFilter} options={distributionOptions} onChange={setDistributionFilter} />
-          <FilterSelect label="Date range" value={periodFilter} options={periodOptions} onChange={setPeriodFilter} />
-          <FilterSelect label="Sort by" value={sort} options={sortOptions} onChange={setSort} />
+          <FilterPopover
+            fields={[
+              { key: "status", label: "Request status", type: "select", options: statusOptions.map((value) => ({ value, label: value })) },
+              { key: "distribution", label: "Distribution", type: "select", options: distributionOptions.map((value) => ({ value, label: value })) },
+              { key: "period", label: "Date range", type: "select", options: periodOptions.map((value) => ({ value, label: value })) },
+              { key: "sort", label: "Sort by", type: "select", options: sortOptions.map((value) => ({ value, label: value })) },
+            ]}
+            values={{ status: statusFilter, distribution: distributionFilter, period: periodFilter, sort }}
+            defaults={{ status: "All statuses", distribution: "All distribution states", period: "All time", sort: "Newest first" }}
+            onApply={(next) => {
+              setStatusFilter(next.status as (typeof statusOptions)[number]);
+              setDistributionFilter(next.distribution as (typeof distributionOptions)[number]);
+              setPeriodFilter(next.period as (typeof periodOptions)[number]);
+              setSort(next.sort as (typeof sortOptions)[number]);
+            }}
+            description="Filter consolidated requests by status, distribution progress, or date."
+          />
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-3">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-3">
           <span className="text-xs text-muted-2">Showing {filteredRequests.length} of {requests.length} consolidated requests</span>
-          <button
-            onClick={() => { setSearch(""); setStatusFilter("All statuses"); setDistributionFilter("All distribution states"); setPeriodFilter("All time"); setSort("Newest first"); }}
-            className="text-xs font-semibold text-muted hover:text-foreground"
-          >
-            Clear filters
-          </button>
+          {(search || statusFilter !== "All statuses" || distributionFilter !== "All distribution states" || periodFilter !== "All time" || sort !== "Newest first") && (
+            <button
+              type="button"
+              onClick={() => { setSearch(""); setStatusFilter("All statuses"); setDistributionFilter("All distribution states"); setPeriodFilter("All time"); setSort("Newest first"); }}
+              className="cursor-pointer text-xs font-semibold text-navy-text hover:underline"
+            >
+              Clear search &amp; filters
+            </button>
+          )}
         </div>
       </Card>
 
@@ -177,35 +190,6 @@ export function DepartmentConsolidatedHistoryClient({
         )}
       </div>
     </div>
-  );
-}
-
-function FilterSelect<T extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: T;
-  options: readonly T[];
-  onChange: (value: T) => void;
-}) {
-  return (
-    <label className="flex min-w-0 flex-col gap-1 text-[10.5px] font-semibold text-muted-2">
-      <span className="h-3.5 leading-3.5">{label}</span>
-      <select
-        value={value}
-        onChange={(event) => onChange(event.target.value as T)}
-        className="input h-9.5 w-full min-w-0 text-xs"
-      >
-        {options.map((option) => (
-          <option key={option} value={option}>
-            {option}
-          </option>
-        ))}
-      </select>
-    </label>
   );
 }
 

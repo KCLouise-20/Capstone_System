@@ -70,6 +70,9 @@ function buildMainNav(role: string | null, permissions: Record<string, boolean>)
   if (permissions["Review annual supply plans"]) {
     nav.push({ href: "/annual-planning/review", label: "Annual Supply Plan Review", icon: ClipboardCheck });
     nav.push({ href: "/annual-planning/archives", label: "Annual Plan Archives", icon: History });
+    if (role !== "Admin") {
+      nav.push({ href: "/admin/annual-supply-cycles", label: "Academic Year Cycles", icon: CalendarCog });
+    }
   } else if (role === "Department Head" && permissions["Manage department requests"]) {
     nav.push({ href: "/annual-planning/archives", label: "Annual Plan History", icon: History });
   }

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { Archive, Search } from "lucide-react";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { StatCard } from "@/components/ui/StatCard";
 import { Badge } from "@/components/ui/Badge";
@@ -29,10 +30,21 @@ export function AnnualSupplyPlanArchivesClient({ plans }: { plans: DepartmentAnn
         <StatCard label="Approved Quantity" value={totalApproved.toLocaleString()} hint="validated by the Supply Office"/>
       </div>
       <Card>
-        <CardHeader title="Search and Filter Archives"/>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_220px]">
-          <label className="flex h-10 items-center gap-2 rounded-lg border border-border bg-background px-3"><Search size={15} className="text-muted-2"/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search plan, department, or item..." className="w-full bg-transparent text-xs outline-none"/></label>
-          <select value={academicYear} onChange={(event) => setAcademicYear(event.target.value)} className="input">{years.map((year) => <option key={year} value={year}>{year}</option>)}</select>
+        <CardHeader title="Archived Annual Plans"/>
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <label className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3">
+            <Search size={15} className="shrink-0 text-muted-2" aria-hidden="true"/>
+            <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search plan, department, or item..." aria-label="Search archived annual plans" className="w-full min-w-0 bg-transparent text-[13px] outline-none placeholder:text-muted-2"/>
+          </label>
+          <FilterPopover
+            fields={[
+              { key: "year", label: "Academic year", type: "select", options: years.map((value) => ({ value, label: value })) },
+            ]}
+            values={{ year: academicYear }}
+            defaults={{ year: "All academic years" }}
+            onApply={(next) => setAcademicYear(next.year)}
+            description="Show finalized annual plans from a selected academic year."
+          />
         </div>
         <p className="text-xs text-muted-2">Showing {filtered.length} of {plans.length} finalized annual plans. Archived records are read-only.</p>
       </Card>

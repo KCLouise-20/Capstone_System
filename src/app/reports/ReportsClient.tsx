@@ -12,6 +12,7 @@ import {
   Download,
 } from "lucide-react";
 import { Card, CardHeader } from "@/components/ui/Card";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Button } from "@/components/ui/Button";
 import { Badge, requestStatusTone } from "@/components/ui/Badge";
 import { cn } from "@/lib/utils";
@@ -28,7 +29,7 @@ import {
 import { ItemPhoto } from "@/components/inventory/ItemPhoto";
 import type { DeliveryRecord, InventoryItem, RequestStatus, StockCardLedgerRow, StockSummaryRow } from "@/lib/types";
 import type { DocumentLetterhead } from "@/lib/letterhead";
-import { formatPhDate } from "@/lib/datetime";
+import { formatPhDate, todayPh } from "@/lib/datetime";
 import type {
   ItemTransactionRow,
   PeriodSummaryReport,
@@ -194,18 +195,6 @@ export function ReportsClient({
 
   function selectRis(refNo: string) {
     updateParams({ ris: refNo });
-  }
-
-  function setPeriodType(pt: ReportPeriodType) {
-    updateParams({ periodType: pt });
-  }
-
-  function setPeriodFrom(value: string) {
-    updateParams({ from: value });
-  }
-
-  function setPeriodTo(value: string) {
-    updateParams({ to: value });
   }
 
   // Fire-and-forget audit trail: log once per distinct "view" of a tab
@@ -553,39 +542,25 @@ export function ReportsClient({
         </div>
 
         {selected === "period" && (
-          <div className="flex flex-wrap items-center gap-3 rounded-lg bg-background px-3 py-2.5">
-            <div className="flex items-center gap-1 rounded-lg border border-border bg-surface p-1">
-              {periodTypeOptions.map((pt) => (
-                <button
-                  key={pt}
-                  onClick={() => setPeriodType(pt)}
-                  className={cn(
-                    "h-7 rounded-md px-3 text-[12px] font-semibold capitalize transition-colors",
-                    periodType === pt ? "bg-foreground text-white" : "text-muted hover:bg-background",
-                  )}
-                >
-                  {pt}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5 text-[12px] text-muted">
-              <span>From</span>
-              <input
-                type="date"
-                value={periodFrom}
-                onChange={(e) => setPeriodFrom(e.target.value)}
-                aria-label="Period from date"
-                className="h-7 rounded-lg border border-border bg-surface px-2 text-[12px] outline-none"
-              />
-              <span>To</span>
-              <input
-                type="date"
-                value={periodTo}
-                onChange={(e) => setPeriodTo(e.target.value)}
-                aria-label="Period to date"
-                className="h-7 rounded-lg border border-border bg-surface px-2 text-[12px] outline-none"
-              />
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background px-3 py-2.5">
+            <span className="text-xs text-muted-2">
+              Showing {periodType} summary from {formatPhDate(periodFrom)} to {formatPhDate(periodTo)}
+            </span>
+            <FilterPopover
+              fields={[
+                {
+                  key: "periodType",
+                  label: "Summary interval",
+                  type: "select",
+                  options: periodTypeOptions.map((value) => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1) })),
+                },
+                { type: "date-range", label: "Report date range", fromKey: "from", toKey: "to" },
+              ]}
+              values={{ periodType, from: periodFrom, to: periodTo }}
+              defaults={{ periodType: "monthly", from: `${todayPh().slice(0, 4)}-01-01`, to: todayPh() }}
+              onApply={(next) => updateParams({ periodType: next.periodType, from: next.from, to: next.to })}
+              description="Choose how the report is grouped and the date range to include."
+            />
           </div>
         )}
 

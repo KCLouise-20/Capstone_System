@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { finalizeDepartmentAnnualSupplyPlan, reviewAnnualSupplyPlanItem } from "@/lib/supabase/mutations";
 import type { AnnualSupplyPlanItem, DepartmentAnnualSupplyPlan } from "@/lib/types";
+import { todayPh } from "@/lib/datetime";
 
 type Draft = { decision: AnnualSupplyPlanItem["reviewStatus"]; quantity: number; remarks: string };
 function pretty(value: string) { return value.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase()); }
@@ -38,7 +39,11 @@ export function AnnualSupplyPlanReviewClient({ plans }: { plans: DepartmentAnnua
     setDrafts((previous) => ({ ...previous, [item.planItemId]: { ...draftFor(item), ...patch } }));
   }
 
-  async function saveDecision(item: AnnualSupplyPlanItem) {
+  async function saveDecision(item: AnnualSupplyPlanItem, plan: DepartmentAnnualSupplyPlan) {
+    if (plan.submissionDeadline && plan.submissionDeadline < todayPh()) {
+      setError("The academic-year submission deadline has passed. This cycle is now read-only.");
+      return;
+    }
     const draft = draftFor(item);
     setBusyItem(item.planItemId); setError(""); setNotice("");
     const result = await reviewAnnualSupplyPlanItem(item.planItemId, draft.decision as Exclude<AnnualSupplyPlanItem["reviewStatus"], "pending">, draft.quantity, draft.remarks);
@@ -48,6 +53,10 @@ export function AnnualSupplyPlanReviewClient({ plans }: { plans: DepartmentAnnua
   }
 
   function finalize(plan: DepartmentAnnualSupplyPlan) {
+    if (plan.submissionDeadline && plan.submissionDeadline < todayPh()) {
+      setError("The academic-year submission deadline has passed. The cycle must be finalized by the Admin or authorized Supply Officer.");
+      return;
+    }
     if (plan.items.some((item) => item.reviewStatus === "pending")) { setError("Review every item in the plan before finalizing it."); return; }
     setError(""); setNotice("");
     startTransition(async () => {
@@ -69,9 +78,12 @@ export function AnnualSupplyPlanReviewClient({ plans }: { plans: DepartmentAnnua
       {error && <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs font-medium text-critical-text">{error}</p>}
       {notice && <p role="status" className="rounded-lg border border-ok-border bg-ok-bg px-3 py-2 text-xs font-medium text-ok-text">{notice}</p>}
       {plans.length > 0 && <p className="rounded-lg border border-border-soft bg-background px-3 py-2 text-xs text-muted-2">Available stock and unit cost are read from the current inventory during review. Pending purchase orders are not represented as a separate record in the current database, so verify any expected incoming deliveries before final approval.</p>}
-      {plans.map((plan) => (
+      {plans.map((plan) => {
+        const deadlinePassed = Boolean(plan.submissionDeadline && plan.submissionDeadline < todayPh());
+        return (
         <Card key={plan.planId}>
-          <div className="flex flex-wrap items-start justify-between gap-2"><div className="flex flex-col gap-1"><CardHeader title={`${plan.planRef} — ${plan.department}`}/><p className="text-xs text-muted-2">AY {plan.academicYear} · Submitted {plan.submittedAt.slice(0, 10)}</p></div><Badge tone="gold">Awaiting Supply Office review</Badge></div>
+          <div className="flex flex-wrap items-start justify-between gap-2"><div className="flex flex-col gap-1"><CardHeader title={`${plan.planRef} — ${plan.department}`}/><p className="text-xs text-muted-2">AY {plan.academicYear} · Submitted {plan.submittedAt.slice(0, 10)} · Deadline {plan.submissionDeadline ?? "Not set"}</p></div><Badge tone={deadlinePassed ? "neutral" : "gold"}>{deadlinePassed ? "Deadline passed — read-only" : "Awaiting Supply Office review"}</Badge></div>
+          {deadlinePassed && <p className="rounded-md border border-gold-border bg-gold-bg px-3 py-2 text-xs text-gold-text">The planning deadline has passed. This plan is visible for reference, but no further Supply Office decisions can be saved. The Admin or authorized Supply Officer may finalize the overall cycle.</p>}
           {plan.purpose && <p className="text-xs text-muted">Department remarks: {plan.purpose}</p>}
           <div className="flex flex-col gap-3">
             {plan.items.map((item) => {
@@ -80,14 +92,14 @@ export function AnnualSupplyPlanReviewClient({ plans }: { plans: DepartmentAnnua
                 <div key={item.planItemId} className="rounded-lg border border-border-soft p-3">
                   <div className="flex flex-wrap items-start justify-between gap-2"><div className="flex flex-col gap-1"><span className="text-sm font-bold">{item.itemName} · {item.departmentRequestedQuantity} {item.unit}</span><span className="text-xs text-muted-2">{item.specifications} · {item.sourceCount || "Multiple / linked"} source requirement(s)</span></div><Badge tone={item.reviewStatus === "pending" ? "low" : item.reviewStatus === "approved" || item.reviewStatus === "partially_approved" ? "ok" : "gold"}>{pretty(item.reviewStatus)}</Badge></div>
                   <div className="grid grid-cols-2 gap-3 rounded-md bg-background p-3 text-xs sm:grid-cols-3"><p><strong>Available stock:</strong> {item.availableStock} {item.unit}</p><p><strong>Estimated unit cost:</strong> {item.estimatedUnitCost == null ? "Not available" : `₱${item.estimatedUnitCost.toLocaleString()}`}</p><p><strong>Department demand:</strong> {item.departmentRequestedQuantity} {item.unit}</p><p><strong>Estimated remaining need:</strong> {Math.max(0, item.departmentRequestedQuantity - item.availableStock)} {item.unit}</p></div>
-                  {item.reviewStatus === "pending" ? (
+                  {item.reviewStatus === "pending" && !deadlinePassed ? (
                     <>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_150px]">
                         <Field label="Supply Office decision"><select value={draft.decision} onChange={(event) => { const decision = event.target.value as Draft["decision"]; updateDraft(item, { decision, quantity: decision === "approved" ? item.departmentRequestedQuantity : decision === "partially_approved" ? Math.max(1, Math.floor(item.departmentRequestedQuantity / 2)) : 0 }); }} className="input"><option value="approved">Approve full quantity</option><option value="partially_approved" disabled={item.departmentRequestedQuantity <= 1}>Partially approve</option><option value="deferred">Defer</option><option value="not_recommended">Not recommended</option></select></Field>
                         <Field label="Approved quantity"><input type="text" inputMode="numeric" pattern="[0-9]*" value={draft.quantity} disabled={draft.decision === "deferred" || draft.decision === "not_recommended"} onChange={(event) => { const value = event.target.value; if (value === "") updateDraft(item, { quantity: 0 }); else if (/^\d+$/.test(value)) updateDraft(item, { quantity: Number(value) }); }} className="input"/></Field>
                       </div>
                       <Field label="Review remarks"><textarea rows={2} value={draft.remarks} onChange={(event) => updateDraft(item, { remarks: event.target.value })} placeholder="Explain quantity adjustments, deferral, or non-recommendation." className="input h-auto resize-y py-2"/></Field>
-                      <div className="flex justify-end"><Button variant="dark" className="h-8 px-3 text-xs" disabled={busyItem === item.planItemId} onClick={() => saveDecision(item)}><CheckCircle2 size={14}/>{busyItem === item.planItemId ? "Saving..." : "Save decision"}</Button></div>
+                      <div className="flex justify-end"><Button variant="dark" className="h-8 px-3 text-xs" disabled={busyItem === item.planItemId} onClick={() => saveDecision(item, plan)}><CheckCircle2 size={14}/>{busyItem === item.planItemId ? "Saving..." : "Save decision"}</Button></div>
                     </>
                   ) : (
                     <p className="text-xs text-muted">Decision: <strong>{pretty(item.reviewStatus)}</strong> · Approved quantity: <strong>{item.approvedQuantity ?? 0}</strong>{item.reviewRemarks ? ` · ${item.reviewRemarks}` : ""}</p>
@@ -96,11 +108,17 @@ export function AnnualSupplyPlanReviewClient({ plans }: { plans: DepartmentAnnua
               );
             })}
           </div>
-          <Field label="Final plan remarks"><textarea rows={2} value={finalRemarks[plan.planId] ?? ""} onChange={(event) => setFinalRemarks((previous) => ({ ...previous, [plan.planId]: event.target.value }))} placeholder="Optional overall Supply Office remarks" className="input h-auto resize-y py-2"/></Field>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-3"><span className="text-xs text-muted-2">{plan.items.filter((item) => item.reviewStatus !== "pending").length} of {plan.items.length} item decisions completed</span><Button onClick={() => finalize(plan)} disabled={isPending || busyPlan === plan.planId || plan.items.some((item) => item.reviewStatus === "pending")}><CheckCircle2 size={14}/>{busyPlan === plan.planId ? "Finalizing..." : "Finalize Department Plan"}</Button></div>
+          {deadlinePassed ? (
+            <p className="text-xs text-muted-2">Department plan review is read-only because the cycle deadline has passed.</p>
+          ) : (
+            <>
+              <Field label="Final plan remarks"><textarea rows={2} value={finalRemarks[plan.planId] ?? ""} onChange={(event) => setFinalRemarks((previous) => ({ ...previous, [plan.planId]: event.target.value }))} placeholder="Optional overall Supply Office remarks" className="input h-auto resize-y py-2"/></Field>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-3"><span className="text-xs text-muted-2">{plan.items.filter((item) => item.reviewStatus !== "pending").length} of {plan.items.length} item decisions completed</span><Button onClick={() => finalize(plan)} disabled={isPending || busyPlan === plan.planId || plan.items.some((item) => item.reviewStatus === "pending")}><CheckCircle2 size={14}/>{busyPlan === plan.planId ? "Finalizing..." : "Finalize Department Plan"}</Button></div>
+            </>
+          )}
         </Card>
-      ))}
-      {plans.length === 0 && <Card><p className="py-8 text-center text-sm text-muted-2">No departmental annual supply plans are awaiting review. Plans will appear here when the Administrator moves a planning cycle to Supply Review.</p></Card>}
+      ); })}
+      {plans.length === 0 && <Card><p className="py-8 text-center text-sm text-muted-2">No departmental annual supply plans are awaiting review. Plans appear here as soon as Department Heads submit them during an active academic-year cycle.</p></Card>}
     </div>
   );
 }

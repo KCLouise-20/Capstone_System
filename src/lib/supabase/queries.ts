@@ -6,7 +6,6 @@ import type {
   AnnualSupplyCycleStatus,
   AnnualSupplyNeed,
   AnnualSupplyPlanItem,
-  AnnualSupplyDeliveryOption,
   DepartmentAnnualSupplyPlan,
   DepartmentAnnualSupplyPlanningData,
   CategoryStock,
@@ -842,8 +841,18 @@ export async function getDepartments() {
   return (data ?? []).map((row) => ({
     name: row.dept_name,
     description: row.description,
-    active: row.status === "active",
+    active: String(row.status ?? "").toLowerCase() === "active",
   }));
+}
+
+/**
+ * Department selectors must only receive active departments. Keep
+ * getDepartments() unchanged in purpose for System Settings, where Admins
+ * need to see both active and inactive departments to manage their status.
+ */
+export async function getActiveDepartments() {
+  const departments = await getDepartments();
+  return departments.filter((department) => department.active);
 }
 
 export async function getUnitsOfMeasure() {
@@ -1098,11 +1107,11 @@ export async function getMyRequests(): Promise<SupplyRequest[]> {
   const { data } = await supabase
     .from("releases")
     .select(
-      "release_id, ris_number, release_date, status, remarks, approved_by_name, approved_at, released_at, rejected_at, release_items(quantity, items(item_name, unit, stock_quantity)), approver:approved_by(full_name, roles(name))",
+      "release_id, ris_number, release_date, created_at, status, remarks, approved_by_name, approved_at, released_at, rejected_at, release_items(quantity, items(item_name, unit, stock_quantity)), approver:approved_by(full_name, roles(name))",
     )
     .eq("requested_by", user.id)
     .order("created_at", { ascending: false })
-    .returns<ReleaseRow[]>();
+    .returns<(ReleaseRow & { created_at: string | null })[]>();
 
   const releaseIds = (data ?? []).map((row) => row.release_id);
   const { data: sourceLinks } = releaseIds.length
@@ -1128,6 +1137,7 @@ export async function getMyRequests(): Promise<SupplyRequest[]> {
     return {
       refNo: row.ris_number,
       date: row.release_date ?? "",
+      createdAt: row.created_at ?? undefined,
       itemCount: items.length,
       status: consolidatedRefBySource.has(row.release_id) ? "Consolidated" : mapReleaseStatus(row.status),
       items,
@@ -1922,6 +1932,28 @@ export async function getAnnualSupplyCycles(): Promise<AnnualSupplyCycle[]> {
   return (data ?? []).map(mapAnnualSupplyCycle);
 }
 
+/**
+ * Accepted quantities are exposed through a permission-scoped SECURITY
+ * DEFINER RPC. The underlying progress view includes PO receipts that may
+ * have multiple departmental plan allocations for one inventory item.
+ */
+async function getAcceptedAnnualSupplyProgress(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  planItemIds: number[],
+): Promise<Map<number, number>> {
+  if (planItemIds.length === 0) return new Map();
+  const { data, error } = await supabase.rpc("get_annual_supply_plan_delivery_progress", {
+    p_plan_item_ids: planItemIds,
+  });
+  if (error) {
+    throw new Error(`Unable to load accepted annual supply quantities: ${error.message}. Apply the annual supply progress access patch included with this source package.`);
+  }
+  const rows = (data ?? []) as unknown as { plan_item_id: number; accepted_quantity: number | string | null }[];
+  return new Map<number, number>(rows.map((row): [number, number] => [
+    Number(row.plan_item_id), Number(row.accepted_quantity ?? 0),
+  ]));
+}
+
 type AnnualSupplyNeedRow = {
   need_id: number;
   cycle_id: number;
@@ -2014,7 +2046,10 @@ export async function getDepartmentAnnualSupplyPlanningData(): Promise<Departmen
   if (profile?.role !== "Department Head" || !profile.permissions["Manage department requests"] || !profile.department || profile.departmentId === null) return empty;
   const supabase = await createClient();
   const cycles = await getAnnualSupplyCycles();
-  const cycle = cycles.find((entry) => ["open", "department_review", "supply_review", "finalized"].includes(entry.status)) ?? null;
+  // Prefer the currently active cycle over a newer-start-date finalized record.
+  const cycle = cycles.find((entry) => ["open", "department_review", "supply_review"].includes(entry.status))
+    ?? cycles.find((entry) => entry.status === "finalized")
+    ?? null;
   if (!cycle) return { ...empty, department: profile.department };
 
   const [{ data: needRows }, { data: planRow }] = await Promise.all([
@@ -2058,14 +2093,8 @@ export async function getDepartmentAnnualSupplyPlanningData(): Promise<Departmen
     ]);
     const sourceCounts = new Map<number, number>();
     for (const source of sources ?? []) sourceCounts.set(source.plan_item_id, (sourceCounts.get(source.plan_item_id) ?? 0) + 1);
-    const planItemIds = (planItems ?? []).map((row) => row.plan_item_id);
-    const { data: deliveryRows } = planItemIds.length
-      ? await supabase.from("delivery_items").select("annual_supply_plan_item_id, quantity").in("annual_supply_plan_item_id", planItemIds).returns<{ annual_supply_plan_item_id: number | null; quantity: number }[]>()
-      : { data: [] as { annual_supply_plan_item_id: number | null; quantity: number }[] };
-    const receivedByPlanItem = new Map<number, number>();
-    for (const delivery of deliveryRows ?? []) {
-      if (delivery.annual_supply_plan_item_id !== null) receivedByPlanItem.set(delivery.annual_supply_plan_item_id, (receivedByPlanItem.get(delivery.annual_supply_plan_item_id) ?? 0) + Number(delivery.quantity));
-    }
+    const planItemIds = (planItems ?? []).map((row) => Number(row.plan_item_id));
+    const receivedByPlanItem = await getAcceptedAnnualSupplyProgress(supabase, planItemIds);
     const items: AnnualSupplyPlanItem[] = (planItems ?? []).map((row) => {
       const receivedQuantity = receivedByPlanItem.get(Number(row.plan_item_id)) ?? 0;
       const approvedQuantity = row.approved_quantity === null ? null : Number(row.approved_quantity);
@@ -2126,7 +2155,7 @@ export async function getAnnualSupplyPlansForReview(): Promise<DepartmentAnnualS
       }[]>(),
     getAnnualSupplyCycles(),
   ]);
-  const eligibleCycles = new Map(cycles.filter((cycle) => cycle.status === "supply_review").map((cycle) => [cycle.cycleId, cycle]));
+  const eligibleCycles = new Map(cycles.filter((cycle) => ["open", "department_review", "supply_review"].includes(cycle.status)).map((cycle) => [cycle.cycleId, cycle]));
   const rows = (planRows ?? []).filter((row) => eligibleCycles.has(row.cycle_id));
   if (!rows.length) return [];
 
@@ -2181,7 +2210,9 @@ export async function getAnnualSupplyPlansForReview(): Promise<DepartmentAnnualS
   return rows.map((row) => ({
     planId: Number(row.plan_id), planRef: row.plan_ref ?? `PLAN-${row.plan_id}`,
     cycleId: Number(row.cycle_id), academicYear: eligibleCycles.get(row.cycle_id)?.academicYear ?? "—",
-    department: deptNames.get(row.department_id) ?? "—", status: row.status,
+    department: deptNames.get(row.department_id) ?? "—",
+    submissionDeadline: eligibleCycles.get(row.cycle_id)?.submissionDeadline ?? null,
+    status: row.status,
     approvalOutcome: row.approval_outcome, purpose: row.purpose, submittedAt: row.submitted_at,
     items: grouped.get(row.plan_id) ?? [],
   }));
@@ -2223,20 +2254,14 @@ export async function getAnnualSupplyPlanArchives(): Promise<DepartmentAnnualSup
     supabase.from("departments").select("dept_id, dept_name").in("dept_id", deptIds).returns<{ dept_id: number; dept_name: string }[]>(),
   ]);
   const itemIds = (planItems ?? []).map((item) => item.plan_item_id);
-  const [{ data: sourceRows }, { data: deliveryRows }] = await Promise.all([
+  const [{ data: sourceRows }, receivedByPlanItem] = await Promise.all([
     itemIds.length
       ? supabase.from("department_supply_plan_sources").select("plan_item_id").in("plan_item_id", itemIds).returns<{ plan_item_id: number }[]>()
       : Promise.resolve({ data: [] as { plan_item_id: number }[] }),
-    itemIds.length
-      ? supabase.from("delivery_items").select("annual_supply_plan_item_id, quantity").in("annual_supply_plan_item_id", itemIds).returns<{ annual_supply_plan_item_id: number | null; quantity: number }[]>()
-      : Promise.resolve({ data: [] as { annual_supply_plan_item_id: number | null; quantity: number }[] }),
+    getAcceptedAnnualSupplyProgress(supabase, itemIds.map(Number)),
   ]);
   const sourceCounts = new Map<number, number>();
   for (const source of sourceRows ?? []) sourceCounts.set(source.plan_item_id, (sourceCounts.get(source.plan_item_id) ?? 0) + 1);
-  const receivedByPlanItem = new Map<number, number>();
-  for (const delivery of deliveryRows ?? []) {
-    if (delivery.annual_supply_plan_item_id !== null) receivedByPlanItem.set(delivery.annual_supply_plan_item_id, (receivedByPlanItem.get(delivery.annual_supply_plan_item_id) ?? 0) + Number(delivery.quantity));
-  }
   const grouped = new Map<number, AnnualSupplyPlanItem[]>();
   for (const row of planItems ?? []) {
     const list = grouped.get(row.plan_id) ?? [];
@@ -2266,60 +2291,6 @@ export async function getAnnualSupplyPlanArchives(): Promise<DepartmentAnnualSup
   }));
 }
 
-export async function getAnnualSupplyDeliveryOptions(): Promise<AnnualSupplyDeliveryOption[]> {
-  const profile = await getCurrentUserProfile();
-  if (!profile || !(profile.role === "Admin" || profile.permissions["Record deliveries"])) return [];
-  const supabase = await createClient();
-  const [{ data: plans }, cycles] = await Promise.all([
-    supabase
-      .from("department_supply_plans")
-      .select("plan_id, plan_ref, cycle_id, department_id")
-      .eq("status", "finalized")
-      .returns<{ plan_id: number; plan_ref: string; cycle_id: number; department_id: number }[]>(),
-    getAnnualSupplyCycles(),
-  ]);
-  if (!plans?.length) return [];
-  const cycleById = new Map(cycles.map((cycle) => [cycle.cycleId, cycle]));
-  const eligiblePlans = plans.filter((plan) => cycleById.get(plan.cycle_id)?.status === "finalized");
-  if (!eligiblePlans.length) return [];
-  const planIds = eligiblePlans.map((plan) => plan.plan_id);
-  const deptIds = Array.from(new Set(eligiblePlans.map((plan) => plan.department_id)));
-  const [{ data: planItems }, { data: departments }] = await Promise.all([
-    supabase
-      .from("department_supply_plan_items")
-      .select("plan_item_id, plan_id, item_name, unit, approved_quantity, review_status")
-      .in("plan_id", planIds)
-      .in("review_status", ["approved", "partially_approved"])
-      .returns<{ plan_item_id: number; plan_id: number; item_name: string; unit: string; approved_quantity: number | null; review_status: string }[]>(),
-    supabase.from("departments").select("dept_id, dept_name").in("dept_id", deptIds).returns<{ dept_id: number; dept_name: string }[]>(),
-  ]);
-  if (!planItems?.length) return [];
-  const itemIds = planItems.map((item) => item.plan_item_id);
-  const { data: deliveredRows } = await supabase
-    .from("delivery_items")
-    .select("annual_supply_plan_item_id, quantity")
-    .in("annual_supply_plan_item_id", itemIds)
-    .returns<{ annual_supply_plan_item_id: number | null; quantity: number }[]>();
-  const delivered = new Map<number, number>();
-  for (const row of deliveredRows ?? []) {
-    if (row.annual_supply_plan_item_id !== null) delivered.set(row.annual_supply_plan_item_id, (delivered.get(row.annual_supply_plan_item_id) ?? 0) + Number(row.quantity));
-  }
-  const planById = new Map(eligiblePlans.map((plan) => [plan.plan_id, plan]));
-  const deptNames = new Map((departments ?? []).map((row) => [row.dept_id, row.dept_name]));
-  return planItems.flatMap((item) => {
-    const plan = planById.get(item.plan_id);
-    const approvedQuantity = Number(item.approved_quantity ?? 0);
-    const receivedQuantity = delivered.get(item.plan_item_id) ?? 0;
-    const remainingQuantity = Math.max(0, approvedQuantity - receivedQuantity);
-    if (!plan || remainingQuantity <= 0) return [];
-    return [{
-      planItemId: Number(item.plan_item_id), planRef: plan.plan_ref ?? `PLAN-${plan.plan_id}`,
-      academicYear: cycleById.get(plan.cycle_id)?.academicYear ?? "—",
-      department: deptNames.get(plan.department_id) ?? "—", itemName: item.item_name,
-      unit: item.unit, approvedQuantity, receivedQuantity, remainingQuantity,
-    }];
-  });
-}
 
 /**
  * The material wishlist — every flagged material, newest first, with how

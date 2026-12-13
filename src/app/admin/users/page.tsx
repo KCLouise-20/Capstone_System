@@ -1,5 +1,5 @@
 import { AppShell } from "@/components/layout/AppShell";
-import { getSystemUsersPage, getRoleNames, getDepartments, getCurrentUserProfile } from "@/lib/supabase/queries";
+import { getSystemUsersPage, getRoleNames, getActiveDepartments, getCurrentUserProfile } from "@/lib/supabase/queries";
 import { UsersClient } from "./UsersClient";
 
 const PAGE_SIZE = 10;
@@ -15,7 +15,7 @@ export default async function ManageUsersPage({
   const [{ users, totalCount }, roleNames, departments, profile] = await Promise.all([
     getSystemUsersPage(page, PAGE_SIZE),
     getRoleNames(),
-    getDepartments(),
+    getActiveDepartments(),
     getCurrentUserProfile(),
   ]);
 
@@ -27,7 +27,7 @@ export default async function ManageUsersPage({
         page={page}
         pageSize={PAGE_SIZE}
         roleNames={roleNames}
-        departmentNames={departments.map((d) => d.name)}
+        departmentNames={departments.map((department) => department.name)}
         currentUserEmail={profile?.email ?? ""}
       />
     </AppShell>

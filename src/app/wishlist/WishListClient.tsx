@@ -2,11 +2,12 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Heart, Trash2, CheckCircle2, RotateCcw } from "lucide-react";
+import { Heart, Trash2, CheckCircle2, RotateCcw, Search } from "lucide-react";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { StatCard } from "@/components/ui/StatCard";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import {
   submitWish,
   toggleWishConfirmation,
@@ -35,6 +36,30 @@ export function WishListClient({
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("");
   const [formError, setFormError] = useState("");
+  const [listSearch, setListSearch] = useState("");
+  const [listStatus, setListStatus] = useState("all");
+  const [listCategory, setListCategory] = useState("all");
+  const [listSort, setListSort] = useState("newest");
+
+  const visibleItems = [...items]
+    .filter((item) => {
+      const query = listSearch.trim().toLowerCase();
+      const matchesSearch = !query || [
+        item.itemName,
+        item.description ?? "",
+        item.category ?? "",
+        ...(item.departments ?? []),
+      ].some((value) => value.toLowerCase().includes(query));
+      const matchesStatus = listStatus === "all" || item.status === listStatus;
+      const matchesCategory = listCategory === "all" || (item.category ?? "") === listCategory;
+      return matchesSearch && matchesStatus && matchesCategory;
+    })
+    .sort((a, b) => {
+      if (listSort === "name") return a.itemName.localeCompare(b.itemName, undefined, { sensitivity: "base" });
+      const aTime = Date.parse(a.createdAt) || 0;
+      const bTime = Date.parse(b.createdAt) || 0;
+      return listSort === "oldest" ? aTime - bTime : bTime - aTime;
+    });
 
   const openCount = items.filter((i) => i.status === "open").length;
   const myConfirmCount = items.filter((i) => i.confirmedByMe && !i.isMine).length;
@@ -144,8 +169,29 @@ export function WishListClient({
         </p>
       )}
 
+      <Card className="gap-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <label className="relative min-w-0 flex-1">
+            <Search size={14} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-2"/>
+            <input value={listSearch} onChange={(event) => setListSearch(event.target.value)} placeholder="Search suggested materials..." aria-label="Search wish list items" className="input w-full pl-9"/>
+          </label>
+          <FilterPopover
+            fields={[
+              { key: "status", label: "Suggestion status", type: "select", options: [{ value: "all", label: "All statuses" }, { value: "open", label: "Open" }, { value: "fulfilled", label: "Fulfilled" }] },
+              { key: "category", label: "Category", type: "select", options: [{ value: "all", label: "All categories" }, ...categoryOptions.map((value) => ({ value, label: value }))] },
+              { key: "sort", label: "Sort by", type: "select", options: [{ value: "newest", label: "Newest first" }, { value: "oldest", label: "Oldest first" }, { value: "name", label: "Item name A–Z" }] },
+            ]}
+            values={{ status: listStatus, category: listCategory, sort: listSort }}
+            defaults={{ status: "all", category: "all", sort: "newest" }}
+            onApply={(next) => { setListStatus(next.status); setListCategory(next.category); setListSort(next.sort); }}
+            description="Filter material suggestions by status or category, and change the sort order."
+          />
+        </div>
+        <p className="text-xs text-muted-2">Showing {visibleItems.length} of {items.length} suggestion(s).</p>
+      </Card>
+
       <div className="flex flex-col gap-3">
-        {items.map((item) => {
+        {visibleItems.map((item) => {
           const busy = busyWishId === item.wishId;
           return (
             <Card key={item.wishId} className="gap-2">
@@ -231,10 +277,12 @@ export function WishListClient({
             </Card>
           );
         })}
-        {items.length === 0 && (
+        {visibleItems.length === 0 && (
           <Card>
             <p className="py-8 text-center text-[13px] text-muted-2">
-              Nothing suggested yet — be the first to flag a material.
+              {items.length === 0
+                ? "Nothing suggested yet — be the first to flag a material."
+                : "No suggestions match your search or filters."}
             </p>
           </Card>
         )}

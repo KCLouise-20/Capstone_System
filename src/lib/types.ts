@@ -101,6 +101,8 @@ export interface SupplyRequestItem {
 export interface SupplyRequest {
   refNo: string;
   date: string;
+  /** Original request record creation timestamp; not draft promotion time. */
+  createdAt?: string;
   itemCount: number;
   status: RequestStatus;
   items: SupplyRequestItem[];
@@ -306,6 +308,8 @@ export interface DepartmentAnnualSupplyPlan {
   cycleId: number;
   academicYear: string;
   department: string;
+  /** Submission cutoff inherited from the parent academic-year cycle. */
+  submissionDeadline?: string | null;
   status: "submitted" | "finalized";
   approvalOutcome: "approved" | "partially_approved" | "not_recommended" | null;
   purpose: string | null;
@@ -330,6 +334,165 @@ export interface AnnualSupplyDeliveryOption {
   approvedQuantity: number;
   receivedQuantity: number;
   remainingQuantity: number;
+}
+
+export type PurchaseOrderStatus =
+  | "draft"
+  | "issued"
+  | "partially_received"
+  | "for_inspection"
+  | "awaiting_acceptance"
+  | "partially_accepted"
+  | "partially_waived"
+  | "completed"
+  | "closed_with_waiver"
+  | "cancelled";
+
+export type DeliveryReceiptStatus =
+  | "legacy_posted"
+  | "draft"
+  | "submitted_for_inspection"
+  | "inspection_recorded"
+  | "posted"
+  | "voided"
+  | "reversed";
+
+export interface SupplierRecord {
+  supplierId: number;
+  supplierName: string;
+  contactPerson: string | null;
+  email: string | null;
+  phone: string | null;
+  address: string | null;
+  tin: string | null;
+  isActive: boolean;
+  notes: string | null;
+}
+
+export interface AnnualPlanOrderOption {
+  planItemId: number;
+  cycleId: number;
+  planRef: string;
+  academicYear: string;
+  department: string;
+  itemId: number;
+  itemName: string;
+  selectedItemName: string;
+  specifications: string;
+  unit: string;
+  approvedQuantity: number;
+  acceptedQuantity: number;
+  orderedQuantity: number;
+  waivedQuantity: number;
+  remainingToOrder: number;
+  estimatedUnitCost: number;
+}
+
+export type PurchaseOrderSource = "annual_plan" | "supplemental";
+
+export interface SupplementalInventoryItemOption {
+  itemId: number;
+  itemCode: string;
+  itemName: string;
+  description: string | null;
+  unit: string;
+  stockQuantity: number;
+  unitCost: number | null;
+}
+
+export interface PurchaseOrderItemRecord {
+  purchaseOrderItemId: number;
+  planItemId: number | null;
+  itemId: number;
+  itemName: string;
+  selectedItemName: string;
+  specifications: string;
+  unit: string;
+  department: string;
+  planRef: string;
+  orderedQuantity: number;
+  unitCost: number;
+  deliveredQuantity: number;
+  acceptedQuantity: number;
+  waivedQuantity: number;
+  pendingQuantity: number;
+  remainingToReceive: number;
+}
+
+export interface DeliveryInspectionRecord {
+  inspectionId: number;
+  inspectionStatus: "approved" | "partially_approved" | "rejected";
+  inspectionDate: string;
+  inspectorName: string;
+  inspectorDesignation: string | null;
+  referenceNumber: string | null;
+  remarks: string | null;
+}
+
+export interface DeliveryReceiptItemRecord {
+  receiptItemId: number;
+  purchaseOrderItemId: number;
+  itemName: string;
+  selectedItemName: string;
+  specifications: string;
+  unit: string;
+  supplierOfferName: string | null;
+  deliveredQuantity: number;
+  acceptedQuantity: number;
+  rejectedQuantity: number;
+  unitCost: number;
+  remarks: string | null;
+}
+
+export interface DeliveryReceiptRecord {
+  deliveryId: number;
+  refNo: string;
+  purchaseOrderId: number;
+  poNumber: string;
+  supplierName: string;
+  deliveryDate: string;
+  invoiceDrNumber: string | null;
+  warehouseLocation: string;
+  receiptStatus: DeliveryReceiptStatus;
+  receivedByName: string | null;
+  remarks: string | null;
+  submittedForInspectionAt: string | null;
+  postedAt: string | null;
+  voidedAt: string | null;
+  reversedAt: string | null;
+  items: DeliveryReceiptItemRecord[];
+  inspection: DeliveryInspectionRecord | null;
+}
+
+export interface PurchaseOrderRecord {
+  purchaseOrderId: number;
+  poNumber: string;
+  cycleId: number | null;
+  orderSource: PurchaseOrderSource;
+  academicYear: string;
+  procurementReference: string | null;
+  supplementalReason: string | null;
+  supplierId: number;
+  supplierName: string;
+  orderDate: string;
+  status: PurchaseOrderStatus;
+  remarks: string | null;
+  acceptanceDate: string | null;
+  closedAt: string | null;
+  items: PurchaseOrderItemRecord[];
+  receipts: DeliveryReceiptRecord[];
+  totalQuantity: number;
+  totalValue: number;
+  acceptedQuantity: number;
+  waivedQuantity: number;
+}
+
+export interface DeliveriesWorkspaceData {
+  suppliers: SupplierRecord[];
+  cycles: AnnualSupplyCycle[];
+  orderOptions: AnnualPlanOrderOption[];
+  inventoryItems: SupplementalInventoryItemOption[];
+  purchaseOrders: PurchaseOrderRecord[];
 }
 
 

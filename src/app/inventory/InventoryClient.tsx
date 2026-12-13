@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import QRCode from "qrcode";
-import { Search, ChevronDown, Plus, Pencil, QrCode, ScanLine, ImagePlus, Trash2, Ban, RotateCcw } from "lucide-react";
+import { Search, Plus, Pencil, QrCode, ScanLine, ImagePlus, Trash2, Ban, RotateCcw } from "lucide-react";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Card } from "@/components/ui/Card";
 import { StatCard } from "@/components/ui/StatCard";
 import { Badge, stockStatusTone } from "@/components/ui/Badge";
@@ -76,6 +77,7 @@ export function InventoryClient({
 
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("All categories");
+  const [stockStatusFilter, setStockStatusFilter] = useState("All stock statuses");
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCode, setEditingCode] = useState<string | null>(null);
@@ -100,7 +102,7 @@ export function InventoryClient({
   const [preparingLabels, setPreparingLabels] = useState(false);
 
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const isFiltering = search.trim() !== "" || category !== "All categories";
+  const isFiltering = search.trim() !== "" || category !== "All categories" || stockStatusFilter !== "All stock statuses";
 
   // Categories come from the full inventory (allItems), not just this page
   // — otherwise the dropdown's options would shrink/change as you paged
@@ -117,13 +119,14 @@ export function InventoryClient({
   // pages turns out to matter in practice.
   const filtered = useMemo(() => {
     return items.filter((item) => {
-      const matchesSearch =
-        item.itemName.toLowerCase().includes(search.toLowerCase()) ||
-        item.itemCode.toLowerCase().includes(search.toLowerCase());
+      const query = search.trim().toLowerCase();
+      const matchesSearch = !query || [item.itemName, item.itemCode, item.description ?? "", item.category]
+        .some((value) => value.toLowerCase().includes(query));
       const matchesCategory = category === "All categories" || item.category === category;
-      return matchesSearch && matchesCategory;
+      const matchesStockStatus = stockStatusFilter === "All stock statuses" || item.status === stockStatusFilter;
+      return matchesSearch && matchesCategory && matchesStockStatus;
     });
-  }, [items, search, category]);
+  }, [items, search, category, stockStatusFilter]);
 
   function goToPage(nextPage: number) {
     const clamped = Math.min(Math.max(1, nextPage), totalPages);
@@ -381,35 +384,32 @@ export function InventoryClient({
 
       <Card>
         <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-          <div className="flex h-9.5 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3">
-            <Search size={15} strokeWidth={1.8} className="text-muted-2" />
+          <label className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3">
+            <Search size={15} strokeWidth={1.8} className="shrink-0 text-muted-2" aria-hidden="true" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search items..."
-              className="w-full bg-transparent text-[13px] outline-none placeholder:text-muted-2"
+              placeholder="Search items by name or item code..."
+              aria-label="Search inventory items"
+              className="w-full min-w-0 bg-transparent text-[13px] outline-none placeholder:text-muted-2"
             />
-          </div>
-          <div className="flex items-center gap-2.5">
-            <div className="relative flex-1 sm:flex-none">
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                aria-label="Filter by category"
-                className="h-9.5 w-full appearance-none rounded-lg border border-border bg-surface pl-3 pr-8 text-[13px] font-medium text-[#3f3f46] outline-none"
-              >
-                {categories.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown
-                size={14}
-                strokeWidth={1.8}
-                className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-2"
-              />
-            </div>
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <FilterPopover
+              fields={[
+                { key: "category", label: "Category", type: "select", options: categories.map((value) => ({ value, label: value })) },
+                {
+                  key: "stockStatus",
+                  label: "Stock status",
+                  type: "select",
+                  options: ["All stock statuses", "OK", "Low", "Critical"].map((value) => ({ value, label: value })),
+                },
+              ]}
+              values={{ category, stockStatus: stockStatusFilter }}
+              defaults={{ category: "All categories", stockStatus: "All stock statuses" }}
+              onApply={(next) => { setCategory(next.category); setStockStatusFilter(next.stockStatus); }}
+              description="Filter inventory items by category and current stock status."
+            />
             <Button variant="outline" onClick={openScan} className="shrink-0">
               <ScanLine size={14} strokeWidth={1.8} />
               Scan
@@ -581,7 +581,7 @@ export function InventoryClient({
             {filtered.length === 0 && (
               <tr>
                 <td colSpan={9} className="px-3 py-8 text-center text-muted-2">
-                  No items match your search.
+                  No items match your search or filters.
                 </td>
               </tr>
             )}

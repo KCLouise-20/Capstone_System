@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/Badge";
 import { Card, CardHeader } from "@/components/ui/Card";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import type {
   DepartmentAnalyticsMetric,
   DepartmentAnalyticsStatus,
@@ -68,34 +69,6 @@ function MetricCard({
       </div>
       <span className="text-[23px] font-extrabold tracking-tight text-foreground">{value}</span>
       <span className="text-[10.5px] leading-4 text-muted-2">{hint}</span>
-    </div>
-  );
-}
-
-function PeriodSelector({
-  value,
-  onChange,
-}: {
-  value: Period;
-  onChange: (value: Period) => void;
-}) {
-  return (
-    <div className="inline-flex rounded-lg border border-border bg-background p-0.5" role="group" aria-label="Analytics time period">
-      {PERIODS.map((period) => (
-        <button
-          key={period.value}
-          type="button"
-          onClick={() => onChange(period.value)}
-          aria-pressed={value === period.value}
-          className={`rounded-md px-3 py-1.5 text-[11px] font-semibold transition-colors ${
-            value === period.value
-              ? "bg-navy text-white shadow-sm"
-              : "text-muted hover:bg-surface hover:text-foreground"
-          }`}
-        >
-          {period.label}
-        </button>
-      ))}
     </div>
   );
 }
@@ -461,36 +434,44 @@ export function OverallSupplyAnalyticsClient({ data }: { data: OverallSupplyAnal
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <PeriodSelector value={period} onChange={setPeriod} />
+          <FilterPopover
+            fields={[
+              {
+                key: "period",
+                label: "Reporting period",
+                type: "select",
+                options: PERIODS.map((option) => ({ value: option.value, label: option.label })),
+              },
+              {
+                key: "department",
+                label: "Department",
+                type: "select",
+                options: [
+                  { value: "all", label: "All departments" },
+                  ...analytics.departments.map((department) => ({ value: department.department, label: department.department })),
+                ],
+              },
+            ]}
+            values={{ period, department: selectedDepartment }}
+            defaults={{ period: "monthly", department: "all" }}
+            onApply={(next) => {
+              setPeriod(next.period as Period);
+              setSelectedDepartment(next.department);
+            }}
+            description="Choose the reporting period and department to analyze."
+          />
           <button
             type="button"
             onClick={() => exportDepartmentCsv(analytics.departments, period)}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-[11px] font-semibold text-foreground hover:bg-background"
+            className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-[11px] font-semibold text-foreground hover:bg-background"
           >
             <Download size={13} /> Export CSV
           </button>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-3 py-2.5">
-        <label htmlFor="analytics-department" className="text-[11px] font-semibold text-muted">Department focus</label>
-        <select
-          id="analytics-department"
-          value={selectedDepartment}
-          onChange={(event) => setSelectedDepartment(event.target.value)}
-          className="h-8 min-w-48 rounded-md border border-border bg-background px-2.5 text-[11px] text-foreground outline-none focus:border-navy"
-        >
-          <option value="all">All departments</option>
-          {analytics.departments.map((department) => (
-            <option key={department.department} value={department.department}>{department.department}</option>
-          ))}
-        </select>
-        {selectedDepartment !== "all" && (
-          <button type="button" onClick={() => setSelectedDepartment("all")} className="text-[10.5px] font-semibold text-navy hover:underline">
-            Clear
-          </button>
-        )}
-        <span className="ml-auto text-[10px] text-muted-2">{periodDescription} · Philippine time</span>
+      <div className="flex items-center justify-end">
+        <span className="text-[10px] text-muted-2">{periodDescription} · Philippine time · {scopeLabel}</span>
       </div>
 
       <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">

@@ -2,7 +2,8 @@
 
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, ChevronDown, Download } from "lucide-react";
+import { Search, Download } from "lucide-react";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Card } from "@/components/ui/Card";
 import { Badge, actionTone } from "@/components/ui/Badge";
 import { Pagination } from "@/components/ui/Pagination";
@@ -46,7 +47,9 @@ export function LogsClient({
   const filtered = useMemo(
     () =>
       logs.filter((log) => {
-        const matchesSearch = log.description.toLowerCase().includes(search.toLowerCase());
+        const query = search.trim().toLowerCase();
+        const matchesSearch = !query || [log.description, log.user, log.action, log.module, log.timestamp]
+          .some((value) => value.toLowerCase().includes(query));
         const matchesAction = action === "All actions" || log.action === action;
         const matchesUser = user === "All users" || log.user === user;
         return matchesSearch && matchesAction && matchesUser;
@@ -75,23 +78,32 @@ export function LogsClient({
 
   return (
     <Card>
-      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:flex-wrap">
-        <div className="flex h-9.5 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3 sm:min-w-[180px]">
-          <Search size={15} strokeWidth={1.8} className="text-muted-2" />
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+        <label className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-3 sm:min-w-[180px]">
+          <Search size={15} strokeWidth={1.8} className="shrink-0 text-muted-2" aria-hidden="true" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search logs..."
-            className="w-full bg-transparent text-[13px] outline-none placeholder:text-muted-2"
+            aria-label="Search logs"
+            className="w-full min-w-0 bg-transparent text-[13px] outline-none placeholder:text-muted-2"
           />
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Dropdown value={action} onChange={setAction} options={actionTypes} label="Filter by action type" />
-          <Dropdown value={user} onChange={setUser} options={users} label="Filter by user" />
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <FilterPopover
+            fields={[
+              { key: "action", label: "Action type", type: "select", options: actionTypes.map((value) => ({ value, label: value })) },
+              { key: "user", label: "User", type: "select", options: users.map((value) => ({ value, label: value })) },
+            ]}
+            values={{ action, user }}
+            defaults={{ action: "All actions", user: "All users" }}
+            onApply={(next) => { setAction(next.action); setUser(next.user); }}
+            description="Narrow the audit trail by action type or account."
+          />
           <button
             onClick={exportCsv}
             aria-label="Export logs as CSV"
-            className="flex h-9.5 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-[13px] font-semibold text-[#3f3f46] hover:bg-background"
+            className="flex h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-[13px] font-semibold text-[#3f3f46] hover:bg-background"
           >
             <Download size={14} strokeWidth={1.8} />
             Export
@@ -152,36 +164,3 @@ export function LogsClient({
   );
 }
 
-function Dropdown({
-  value,
-  onChange,
-  options,
-  label,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  options: string[];
-  label: string;
-}) {
-  return (
-    <div className="relative">
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        aria-label={label}
-        className="h-9.5 appearance-none rounded-lg border border-border bg-surface pl-3 pr-8 text-[13px] font-medium text-[#3f3f46] outline-none"
-      >
-        {options.map((o) => (
-          <option key={o} value={o}>
-            {o}
-          </option>
-        ))}
-      </select>
-      <ChevronDown
-        size={14}
-        strokeWidth={1.8}
-        className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-2"
-      />
-    </div>
-  );
-}
