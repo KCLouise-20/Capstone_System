@@ -136,6 +136,86 @@ function ModalShell({ title, subtitle, onClose, children, wide = false }: {
   );
 }
 
+type ActionConfirmation = {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  tone?: "default" | "danger";
+};
+
+/** Reusable confirmation prompt for actions that save or change delivery records. */
+function useActionConfirmation() {
+  const [pending, setPending] = useState<{
+    details: ActionConfirmation;
+    action: () => void | Promise<void>;
+  } | null>(null);
+
+  function requestConfirmation(details: ActionConfirmation, action: () => void | Promise<void>) {
+    setPending({ details, action });
+  }
+
+  function cancelConfirmation() {
+    setPending(null);
+  }
+
+  function acceptConfirmation() {
+    const action = pending?.action;
+    setPending(null);
+    if (action) void action();
+  }
+
+  const confirmationDialog = pending ? (
+    <ConfirmationDialog
+      {...pending.details}
+      onCancel={cancelConfirmation}
+      onConfirm={acceptConfirmation}
+    />
+  ) : null;
+
+  return { requestConfirmation, confirmationDialog };
+}
+
+function ConfirmationDialog({ title, message, confirmLabel, tone = "default", onCancel, onConfirm }: ActionConfirmation & {
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4"
+      role="presentation"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}
+    >
+      <section
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="delivery-action-confirm-title"
+        aria-describedby="delivery-action-confirm-message"
+        className="w-full max-w-md rounded-2xl border border-border bg-surface p-5 shadow-2xl"
+      >
+        <div className="flex items-start gap-3">
+          <span className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-full ${tone === "danger" ? "bg-critical-bg text-critical-text" : "bg-background text-foreground"}`}>
+            <AlertTriangle size={18}/>
+          </span>
+          <div className="min-w-0">
+            <h3 id="delivery-action-confirm-title" className="text-sm font-bold text-foreground">{title}</h3>
+            <p id="delivery-action-confirm-message" className="mt-1.5 text-xs leading-5 text-muted">{message}</p>
+          </div>
+        </div>
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
+          <Button variant="outline" onClick={onCancel}>Cancel</Button>
+          <Button
+            variant="dark"
+            className={tone === "danger" ? "bg-critical-text hover:opacity-90" : ""}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </Button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function StatCard({ label, value, detail, icon: Icon }: { label: string; value: string | number; detail: string; icon: LucideIcon }) {
   return (
     <Card className="gap-2">
@@ -174,6 +254,7 @@ export function DeliveriesClient({
   const [sourceFilter, setSourceFilter] = useState("all");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [inspectionFeedback, setInspectionFeedback] = useState<{ receiptId: number; type: "success" | "error"; message: string } | null>(null);
   const [showCreatePo, setShowCreatePo] = useState(false);
   const [showSuppliers, setShowSuppliers] = useState(false);
   const [receivingPoId, setReceivingPoId] = useState<number | null>(null);
@@ -301,6 +382,34 @@ export function DeliveriesClient({
     }).finally(() => setIsPending(false));
   }
 
+  async function handleSubmitInspection(receiptId: number) {
+    setError("");
+    setNotice("");
+    setInspectionFeedback(null);
+    setIsPending(true);
+    try {
+      const result = await submitDeliveryReceiptForInspection(receiptId);
+      if (result.error) {
+        setInspectionFeedback({ receiptId, type: "error", message: result.error });
+        return;
+      }
+      setInspectionFeedback({
+        receiptId,
+        type: "success",
+        message: "Delivery receipt marked as submitted to the Inspection Department.",
+      });
+      router.refresh();
+    } catch (caught) {
+      setInspectionFeedback({
+        receiptId,
+        type: "error",
+        message: caught instanceof Error ? caught.message : "The receipt could not be submitted for inspection.",
+      });
+    } finally {
+      setIsPending(false);
+    }
+  }
+
   function openPo(poId: number) {
     const po = workspace.purchaseOrders.find((order) => order.purchaseOrderId === poId);
     const activeReceipt = po?.receipts.find((receipt) =>
@@ -310,6 +419,7 @@ export function DeliveriesClient({
     setSelectedReceiptId(activeReceipt?.deliveryId ?? null);
     setError("");
     setNotice("");
+    setInspectionFeedback(null);
   }
 
   if (printTarget) {
@@ -440,7 +550,7 @@ export function DeliveriesClient({
         <ModalShell
           title="Purchase Order Details"
           subtitle={`${selectedPo.poNumber} · ${selectedPo.supplierName} · ${selectedPo.orderSource === "supplemental" ? "Supplemental / Unplanned Purchase" : `Academic Year ${selectedPo.academicYear}`}`}
-          onClose={() => { setSelectedPoId(null); setSelectedReceiptId(null); setError(""); }}
+          onClose={() => { setSelectedPoId(null); setSelectedReceiptId(null); setError(""); setNotice(""); setInspectionFeedback(null); }}
           wide
         >
           {error && <p role="alert" className="mb-3 rounded-lg border border-critical-border bg-critical-bg p-3 text-xs text-critical-text">{error}</p>}
@@ -449,10 +559,12 @@ export function DeliveriesClient({
             po={selectedPo}
             onPrint={() => setPrintTarget({ type: "po", id: selectedPo.purchaseOrderId })}
             onReceive={() => setReceivingPoId(selectedPo.purchaseOrderId)}
-            onSelectReceipt={(id) => setSelectedReceiptId(id)}
+            onSelectReceipt={(id) => { setSelectedReceiptId(id); setInspectionFeedback(null); }}
             selectedReceipt={selectedReceipt}
+            inspectionFeedback={inspectionFeedback}
+            onDismissInspectionFeedback={() => setInspectionFeedback(null)}
             onPrintReceipt={(id) => setPrintTarget({ type: "receipt", id })}
-            onSubmitInspection={(id) => runAction(() => submitDeliveryReceiptForInspection(id), "Receiving receipt submitted to the Inspection Department.")}
+            onSubmitInspection={handleSubmitInspection}
             onRecordInspection={(id) => { setError(""); setNotice(""); setInspectionReceiptId(id); }}
             onFinalize={(id) => runAction(() => finalizeDeliveryAcceptance(id), "Inspection-approved quantities have been accepted and posted to inventory.")}
             onVoid={(id, label) => setReasonAction({ type: "void", id, label })}
@@ -494,7 +606,7 @@ export function DeliveriesClient({
 }
 
 function PurchaseOrderDetail({
-  po, onPrint, onReceive, onSelectReceipt, selectedReceipt, onPrintReceipt,
+  po, onPrint, onReceive, onSelectReceipt, selectedReceipt, inspectionFeedback, onDismissInspectionFeedback, onPrintReceipt,
   onSubmitInspection, onRecordInspection, onFinalize, onVoid, onReverse, onWaive, onCancel,
   canManageInventory, isPending,
 }: {
@@ -503,6 +615,8 @@ function PurchaseOrderDetail({
   onReceive: () => void;
   onSelectReceipt: (id: number | null) => void;
   selectedReceipt: DeliveryReceiptRecord | null;
+  inspectionFeedback: { receiptId: number; type: "success" | "error"; message: string } | null;
+  onDismissInspectionFeedback: () => void;
   onPrintReceipt: (id: number) => void;
   onSubmitInspection: (id: number) => void;
   onRecordInspection: (id: number) => void;
@@ -593,7 +707,7 @@ function PurchaseOrderDetail({
                 </Button>
               </div>
             </div>
-            {selectedReceipt?.deliveryId === receipt.deliveryId && <ReceiptDetail receipt={receipt} onSubmitInspection={() => onSubmitInspection(receipt.deliveryId)} onRecordInspection={() => onRecordInspection(receipt.deliveryId)} onFinalize={() => onFinalize(receipt.deliveryId)} onVoid={() => onVoid(receipt.deliveryId, `Void receipt ${receipt.refNo}. A reason will be recorded in the audit trail.`)} onReverse={() => onReverse(receipt.deliveryId, `Reverse accepted receipt ${receipt.refNo}. This requires Manage inventory permission and sufficient current stock.`)} canManageInventory={canManageInventory} isPending={isPending}/>}
+            {selectedReceipt?.deliveryId === receipt.deliveryId && <ReceiptDetail receipt={receipt} actionFeedback={inspectionFeedback?.receiptId === receipt.deliveryId ? inspectionFeedback : null} onDismissActionFeedback={onDismissInspectionFeedback} onSubmitInspection={() => onSubmitInspection(receipt.deliveryId)} onRecordInspection={() => onRecordInspection(receipt.deliveryId)} onFinalize={() => onFinalize(receipt.deliveryId)} onVoid={() => onVoid(receipt.deliveryId, `Void receipt ${receipt.refNo}. A reason will be recorded in the audit trail.`)} onReverse={() => onReverse(receipt.deliveryId, `Reverse accepted receipt ${receipt.refNo}. This requires Manage inventory permission and sufficient current stock.`)} canManageInventory={canManageInventory} isPending={isPending}/>}
           </div>)}</div>
         )}
       </Card>
@@ -601,8 +715,10 @@ function PurchaseOrderDetail({
   );
 }
 
-function ReceiptDetail({ receipt, onSubmitInspection, onRecordInspection, onFinalize, onVoid, onReverse, canManageInventory, isPending }: {
+function ReceiptDetail({ receipt, actionFeedback, onDismissActionFeedback, onSubmitInspection, onRecordInspection, onFinalize, onVoid, onReverse, canManageInventory, isPending }: {
   receipt: DeliveryReceiptRecord;
+  actionFeedback: { type: "success" | "error"; message: string } | null;
+  onDismissActionFeedback: () => void;
   onSubmitInspection: () => void;
   onRecordInspection: () => void;
   onFinalize: () => void;
@@ -611,6 +727,7 @@ function ReceiptDetail({ receipt, onSubmitInspection, onRecordInspection, onFina
   canManageInventory: boolean;
   isPending: boolean;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const nextStep = receipt.receiptStatus === "draft"
     ? "Print the receipt and physically submit it with the delivered goods. Mark it as submitted only after handover."
     : receipt.receiptStatus === "submitted_for_inspection"
@@ -643,13 +760,19 @@ function ReceiptDetail({ receipt, onSubmitInspection, onRecordInspection, onFina
       <div className="overflow-x-auto rounded-lg border border-border-soft"><table className="w-full min-w-[650px] text-left text-[11px]"><thead className="bg-background text-[10px] uppercase text-muted"><tr><th className="px-3 py-2">Item</th><th className="px-3 py-2 text-right">Delivered</th><th className="px-3 py-2 text-right">Accepted</th><th className="px-3 py-2 text-right">Rejected</th><th className="px-3 py-2 text-right">Unit cost</th></tr></thead><tbody>{receipt.items.map((item) => <tr key={item.receiptItemId} className="border-t border-border-soft"><td className="px-3 py-2"><span className="font-semibold">{item.itemName}</span>{item.supplierOfferName && <span className="block text-muted-2">Supplier offer: {item.supplierOfferName}</span>}</td><td className="px-3 py-2 text-right tabular-nums">{item.deliveredQuantity} {item.unit}</td><td className="px-3 py-2 text-right tabular-nums">{item.acceptedQuantity}</td><td className="px-3 py-2 text-right tabular-nums">{item.rejectedQuantity}</td><td className="px-3 py-2 text-right tabular-nums">{money(item.unitCost)}</td></tr>)}</tbody></table></div>
       {receipt.inspection && <div className="rounded-lg border border-border-soft bg-background p-3"><div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs font-bold text-foreground">Inspection result</span><StatusBadge status={receipt.inspection.inspectionStatus}/></div><div className="mt-2 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3"><Info label="Inspection date" value={dateLabel(receipt.inspection.inspectionDate)}/><Info label="Inspector" value={receipt.inspection.inspectorName}/><Info label="Designation" value={receipt.inspection.inspectorDesignation || "—"}/><Info label="Reference no." value={receipt.inspection.referenceNumber || "—"}/></div>{receipt.inspection.remarks && <p className="mt-2 text-[11px] text-muted">Remarks: {receipt.inspection.remarks}</p>}</div>}
       {receipt.remarks && <p className="text-[11px] text-muted">Receiving remarks: {receipt.remarks}</p>}
+      {actionFeedback && <div role={actionFeedback.type === "error" ? "alert" : "status"} aria-live="polite" className={`flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs font-medium ${actionFeedback.type === "success" ? "border-ok-border bg-ok-bg text-ok-text" : "border-critical-border bg-critical-bg text-critical-text"}`}>
+        {actionFeedback.type === "success" ? <CheckCircle2 size={15} className="mt-0.5 shrink-0"/> : <AlertTriangle size={15} className="mt-0.5 shrink-0"/>}
+        <span className="min-w-0 flex-1">{actionFeedback.message}</span>
+        <button type="button" onClick={onDismissActionFeedback} className="shrink-0" aria-label="Dismiss inspection message"><X size={14}/></button>
+      </div>}
       <div className="flex flex-wrap justify-end gap-2">
-        {receipt.receiptStatus === "draft" && <Button variant="dark" disabled={isPending} onClick={onSubmitInspection}><ClipboardCheck size={14}/> Mark as submitted to Inspection</Button>}
+        {receipt.receiptStatus === "draft" && <Button variant="dark" disabled={isPending} onClick={() => requestConfirmation({ title: "Submit receipt for inspection?", message: `You are about to mark ${receipt.refNo} as submitted to the Inspection Department. Continue only after the printed receipt and delivered goods have been handed over for physical inspection.`, confirmLabel: "Yes, submit receipt" }, onSubmitInspection)}><ClipboardCheck size={14}/> Mark as submitted to Inspection</Button>}
         {receipt.receiptStatus === "submitted_for_inspection" && <Button variant="dark" disabled={isPending} onClick={onRecordInspection}><ClipboardCheck size={14}/> Record returned inspection results</Button>}
-        {receipt.receiptStatus === "inspection_recorded" && <Button variant="dark" disabled={isPending} onClick={onFinalize}><ShieldCheck size={14}/> {receipt.inspection?.inspectionStatus === "rejected" ? "Finalize rejected inspection (no stock)" : "Finalize acceptance & post accepted stock"}</Button>}
+        {receipt.receiptStatus === "inspection_recorded" && <Button variant="dark" disabled={isPending} onClick={() => requestConfirmation({ title: "Finalize delivery acceptance?", message: receipt.inspection?.inspectionStatus === "rejected" ? `You are about to finalize ${receipt.refNo} as rejected. No stock will be added to inventory. This will close the inspection workflow for this receipt.` : `You are about to finalize ${receipt.refNo}. Only the accepted quantities recorded in the inspection results will be posted to inventory. Please verify the quantities before continuing.`, confirmLabel: receipt.inspection?.inspectionStatus === "rejected" ? "Yes, finalize rejection" : "Yes, finalize and post stock" }, onFinalize)}><ShieldCheck size={14}/> {receipt.inspection?.inspectionStatus === "rejected" ? "Finalize rejected inspection (no stock)" : "Finalize acceptance & post accepted stock"}</Button>}
         {["draft", "submitted_for_inspection", "inspection_recorded"].includes(receipt.receiptStatus) && <Button variant="outline" disabled={isPending} onClick={onVoid}><Ban size={14}/> Void receipt</Button>}
         {receipt.receiptStatus === "posted" && canManageInventory && <Button variant="outline" disabled={isPending} onClick={onReverse}><AlertTriangle size={14}/> Reverse accepted stock</Button>}
       </div>
+      {confirmationDialog}
     </div>
   );
 }
@@ -754,6 +877,7 @@ function AnnualPurchaseOrderForm({ cycles, options, suppliers, isPending, onClos
   onManageSuppliers: () => void;
   onCreate: (input: CreatePurchaseOrdersInput) => Promise<string | null>;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const eligibleCycles = cycles.filter((cycle) => ["finalized", "closed"].includes(cycle.status));
   // Prefer the newest finalized cycle that actually has approved quantities
   // available to order. A newer closed cycle may have no remaining plan items.
@@ -798,13 +922,20 @@ function AnnualPurchaseOrderForm({ cycles, options, suppliers, isPending, onClos
       group.push({ planItemId: option.planItemId, quantity, unitCost });
       grouped.set(supplierId, group);
     }
-    const error = await onCreate({
+    const input: CreatePurchaseOrdersInput = {
       cycleId: Number(cycleId),
       orderDate,
       remarks,
       groups: Array.from(grouped.entries()).map(([supplierId, items]) => ({ supplierId, items })),
+    };
+    requestConfirmation({
+      title: "Create Annual Supply Plan Purchase Order(s)?",
+      message: `You are about to create ${input.groups.length} supplier Purchase Order(s) from the selected finalized annual plan. Review the selected items, quantities, suppliers, and costs before continuing.`,
+      confirmLabel: "Yes, create PO(s)",
+    }, async () => {
+      const error = await onCreate(input);
+      if (error) setLocalError(error);
     });
-    if (error) setLocalError(error);
   }
 
   return (
@@ -907,6 +1038,7 @@ function AnnualPurchaseOrderForm({ cycles, options, suppliers, isPending, onClos
           </Button>
         </div>
       </div>
+      {confirmationDialog}
     </div>
   );
 }
@@ -923,6 +1055,7 @@ function SupplementalPurchaseOrderForm({ inventoryItems, suppliers, isPending, c
   onManageSuppliers: () => void;
   onCreate: (input: CreateSupplementalPurchaseOrderInput) => Promise<string | null>;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   type DraftLine = {
     itemId: number;
     itemCode: string;
@@ -997,15 +1130,23 @@ function SupplementalPurchaseOrderForm({ inventoryItems, suppliers, isPending, c
       return !Number.isInteger(quantity) || quantity <= 0 || !Number.isFinite(unitCost) || unitCost < 0;
     });
     if (invalidLine) return setLocalError(`Check the quantity and unit cost for ${invalidLine.itemName}.`);
-    const error = await onCreate({
+    const input: CreateSupplementalPurchaseOrderInput = {
       supplierId: Number(supplierId),
       orderDate,
       procurementReference,
       reason,
       remarks,
       items: lines.map((line) => ({ itemId: line.itemId, quantity: Number(line.quantity), unitCost: Number(line.unitCost) })),
+    };
+    const supplierName = suppliers.find((supplier) => supplier.supplierId === input.supplierId)?.supplierName ?? "the selected supplier";
+    requestConfirmation({
+      title: "Create Supplemental Purchase Order?",
+      message: `You are about to create a supplemental / unplanned Purchase Order for ${supplierName} with ${input.items.length} item line(s). This creates the order only; it does not add stock to inventory. Continue?`,
+      confirmLabel: "Yes, create supplemental PO",
+    }, async () => {
+      const error = await onCreate(input);
+      if (error) setLocalError(error);
     });
-    if (error) setLocalError(error);
   }
 
   return (
@@ -1155,6 +1296,8 @@ function SupplementalPurchaseOrderForm({ inventoryItems, suppliers, isPending, c
         </div>
       </div>
 
+      {confirmationDialog}
+
       {newItemModalOpen && canManageInventory && (
         <SupplementalNewInventoryItemModal
           categories={inventoryCategories}
@@ -1182,6 +1325,7 @@ function SupplementalNewInventoryItemModal({ categories, units, onClose, onCreat
   onClose: () => void;
   onCreated: (item: SupplementalInventoryItemOption) => void;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const [form, setForm] = useState({ itemName: "", description: "", category: categories[0] ?? "", unit: units[0] ?? "", reorderLevel: "0" });
   const [error, setError] = useState("");
   const [isSaving, startSaving] = useTransition();
@@ -1195,23 +1339,31 @@ function SupplementalNewInventoryItemModal({ categories, units, onClose, onCreat
     if (!form.unit) return setError("Select a unit of measure.");
     if (!Number.isInteger(reorderLevel) || reorderLevel < 0) return setError("Reorder level must be a non-negative whole number.");
 
-    startSaving(async () => {
-      const result = await createSupplementalInventoryCatalogItem({
+    const input = {
         itemName,
         description: form.description.trim(),
         category: form.category,
         unit: form.unit,
         reorderLevel,
+    };
+
+    requestConfirmation({
+      title: "Register this inventory item?",
+      message: `You are about to add ${itemName} to the inventory catalog under ${form.category}. Its initial on-hand stock will remain zero; this action will not record a delivery or increase inventory quantity.`,
+      confirmLabel: "Yes, register item",
+    }, () => {
+      startSaving(async () => {
+        const result = await createSupplementalInventoryCatalogItem(input);
+        if (result.error) {
+          setError(result.error);
+          return;
+        }
+        if (!result.data) {
+          setError("The new inventory item was not returned. Refresh and check Inventory before retrying.");
+          return;
+        }
+        onCreated(result.data);
       });
-      if (result.error) {
-        setError(result.error);
-        return;
-      }
-      if (!result.data) {
-        setError("The new inventory item was not returned. Refresh and check Inventory before retrying.");
-        return;
-      }
-      onCreated(result.data);
     });
   }
 
@@ -1266,6 +1418,7 @@ function SupplementalNewInventoryItemModal({ categories, units, onClose, onCreat
             {isSaving ? "Registering..." : "Register Item"}
           </Button>
         </div>
+        {confirmationDialog}
       </section>
     </div>
   );
@@ -1277,14 +1430,26 @@ function SupplierModal({ suppliers, isPending, onClose, onSave }: {
   onClose: () => void;
   onSave: (input: SupplierInput) => Promise<string | null>;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const emptyForm = { supplierName: "", contactPerson: "", email: "", phone: "", address: "", tin: "", notes: "", isActive: true };
   const [form, setForm] = useState(emptyForm);
   const [editingId, setEditingId] = useState<number | undefined>();
   const [localError, setLocalError] = useState("");
-  async function submit() {
-    const error = await onSave({ ...form, supplierId: editingId });
-    if (error) setLocalError(error);
-    else { setForm(emptyForm); setEditingId(undefined); setLocalError(""); }
+  function submit() {
+    setLocalError("");
+    if (!form.supplierName.trim()) return setLocalError("Enter the supplier name.");
+    const input = { ...form, supplierName: form.supplierName.trim(), supplierId: editingId };
+    requestConfirmation({
+      title: editingId ? "Save supplier changes?" : "Add this supplier?",
+      message: editingId
+        ? `You are about to update the supplier record for ${input.supplierName}. Continue?`
+        : `You are about to add ${input.supplierName} to the supplier directory. Continue?`,
+      confirmLabel: editingId ? "Yes, save changes" : "Yes, add supplier",
+    }, async () => {
+      const error = await onSave(input);
+      if (error) setLocalError(error);
+      else { setForm(emptyForm); setEditingId(undefined); setLocalError(""); }
+    });
   }
   function edit(supplier: SupplierRecord) {
     setEditingId(supplier.supplierId);
@@ -1303,7 +1468,7 @@ function SupplierModal({ suppliers, isPending, onClose, onSave }: {
           <Field label="Notes"><textarea className="input min-h-16 resize-y" value={form.notes} onChange={(event) => setForm((previous) => ({ ...previous, notes: event.target.value }))}/></Field>
           <label className="flex items-center gap-2 text-xs font-medium text-muted"><input type="checkbox" checked={form.isActive} onChange={(event) => setForm((previous) => ({ ...previous, isActive: event.target.checked }))}/> Active supplier (available for new POs)</label>
           {localError && <p role="alert" className="text-xs text-critical-text">{localError}</p>}
-          <div className="flex gap-2"><Button variant="dark" disabled={isPending || !form.supplierName.trim()} onClick={submit}>{isPending ? "Saving..." : editingId ? "Save changes" : "Add supplier"}</Button>{editingId && <Button variant="outline" onClick={() => { setEditingId(undefined); setForm(emptyForm); setLocalError(""); }}>Clear</Button>}</div>
+          <div className="flex gap-2"><Button variant="dark" disabled={isPending || !form.supplierName.trim()} onClick={submit}>{isPending ? "Saving..." : editingId ? "Save changes" : "Add supplier"}</Button>{editingId && <Button variant="outline" onClick={() => requestConfirmation({ title: "Clear supplier form?", message: "This will discard the unsaved edits currently shown in the supplier form.", confirmLabel: "Yes, clear form", tone: "danger" }, () => { setEditingId(undefined); setForm(emptyForm); setLocalError(""); })}>Clear</Button>}</div>
         </div>
         <div className="flex flex-col gap-2">
           <h3 className="text-xs font-bold text-foreground">Existing suppliers ({suppliers.length})</h3>
@@ -1312,6 +1477,7 @@ function SupplierModal({ suppliers, isPending, onClose, onSave }: {
             {suppliers.length === 0 && <p className="p-6 text-center text-xs text-muted">No suppliers added yet.</p>}
           </div>
         </div>
+        {confirmationDialog}
       </div>
     </ModalShell>
   );
@@ -1324,6 +1490,7 @@ function ReceivingModal({ po, receivedByName, isPending, onClose, onCreate }: {
   onClose: () => void;
   onCreate: (input: Parameters<typeof createDeliveryReceipt>[0]) => Promise<string | null>;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const [deliveryDate, setDeliveryDate] = useState(todayPh());
   const [invoice, setInvoice] = useState("");
   const [warehouse, setWarehouse] = useState("USTP-Villanueva");
@@ -1348,8 +1515,16 @@ function ReceivingModal({ po, receivedByName, isPending, onClose, onCreate }: {
         return setLocalError(`Check the delivered quantity and actual unit cost for ${original?.itemName ?? "the selected item"}.`);
       }
     }
-    const error = await onCreate({ purchaseOrderId: po.purchaseOrderId, deliveryDate, invoiceDrNumber: invoice, warehouseLocation: warehouse, remarks, items });
-    if (error) setLocalError(error);
+    const input = { purchaseOrderId: po.purchaseOrderId, deliveryDate, invoiceDrNumber: invoice, warehouseLocation: warehouse, remarks, items };
+    const deliveredCount = items.reduce((sum, item) => sum + item.deliveredQuantity, 0);
+    requestConfirmation({
+      title: "Save this receiving record?",
+      message: `You are about to record ${deliveredCount} physically delivered unit(s) for ${po.poNumber}. This creates a delivery receipt only; inventory will not increase until the Inspection Department results are recorded and final acceptance is completed.`,
+      confirmLabel: "Yes, save receiving record",
+    }, async () => {
+      const error = await onCreate(input);
+      if (error) setLocalError(error);
+    });
   }
   return (
     <ModalShell title={`Record delivery · ${po.poNumber}`} subtitle="Record only the quantities physically received in this delivery. Inventory will not change until inspection and final acceptance." onClose={onClose} wide>
@@ -1361,6 +1536,7 @@ function ReceivingModal({ po, receivedByName, isPending, onClose, onCreate }: {
         <div className="overflow-x-auto rounded-lg border border-border-soft"><table className="w-full min-w-[950px] text-left text-[11px]"><thead className="bg-background text-[9.5px] uppercase text-muted"><tr><th className="px-2.5 py-2.5">Ordered item</th><th className="px-2.5 py-2.5 text-right">Ordered</th><th className="px-2.5 py-2.5 text-right">Remaining to receive</th><th className="px-2.5 py-2.5">Supplier offer / actual name</th><th className="px-2.5 py-2.5">Delivered qty</th><th className="px-2.5 py-2.5">Actual unit cost (₱)</th></tr></thead><tbody>{availableLines.map((item) => { const line = lines[item.purchaseOrderItemId]; return <tr key={item.purchaseOrderItemId} className="border-t border-border-soft"><td className="px-2.5 py-2.5"><span className="font-semibold text-foreground">{item.itemName}</span><span className="block text-[10px] text-muted">{item.specifications || item.selectedItemName}</span></td><td className="px-2.5 py-2.5 text-right">{item.orderedQuantity} {item.unit}</td><td className="px-2.5 py-2.5 text-right font-bold">{item.remainingToReceive}</td><td className="px-2.5 py-2.5"><input className="input min-w-[190px]" value={line?.offer ?? item.selectedItemName} onFocus={() => update(item.purchaseOrderItemId, {}, item)} onChange={(event) => update(item.purchaseOrderItemId, { offer: event.target.value }, item)} aria-label={`Supplier offered name for ${item.itemName}`}/></td><td className="px-2.5 py-2.5"><input className="input w-24" type="number" min="0" max={item.remainingToReceive} step="1" value={line?.quantity ?? ""} onChange={(event) => update(item.purchaseOrderItemId, { quantity: event.target.value }, item)} aria-label={`Delivered quantity for ${item.itemName}`}/></td><td className="px-2.5 py-2.5"><input className="input w-28" type="number" min="0.01" step="0.01" value={line?.unitCost ?? (item.unitCost > 0 ? String(item.unitCost) : "")} onChange={(event) => update(item.purchaseOrderItemId, { unitCost: event.target.value }, item)} aria-label={`Actual unit cost for ${item.itemName}`}/></td></tr>; })}{availableLines.length === 0 && <tr><td colSpan={6} className="px-3 py-8 text-center text-xs text-muted">No outstanding quantities are available for receiving.</td></tr>}</tbody></table></div>
         {localError && <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs text-critical-text">{localError}</p>}
         <div className="flex justify-end gap-2 border-t border-border-soft pt-3"><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="dark" disabled={isPending || !availableLines.length} onClick={submit}>{isPending ? "Saving receipt..." : "Save receiving record"}</Button></div>
+        {confirmationDialog}
       </div>
     </ModalShell>
   );
@@ -1373,6 +1549,7 @@ function InspectionModal({ receipt, isPending, serverError, onClose, onSubmit }:
   onClose: () => void;
   onSubmit: (input: Parameters<typeof recordDeliveryInspection>[0]) => void;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const [inspectionDate, setInspectionDate] = useState(todayPh());
   const [inspectorName, setInspectorName] = useState("");
   const [designation, setDesignation] = useState("");
@@ -1391,7 +1568,14 @@ function InspectionModal({ receipt, isPending, serverError, onClose, onSubmit }:
     if (invalid) return setLocalError("For every line, accepted quantity plus rejected quantity must equal the physically delivered quantity.");
     if (!inspectorName.trim()) return setLocalError("Enter the Inspector's name from the inspection document.");
     setLocalError("");
-    onSubmit({ deliveryId: receipt.deliveryId, inspectionDate, inspectorName, inspectorDesignation: designation, referenceNumber: reference, remarks, results: mapped });
+    const input = { deliveryId: receipt.deliveryId, inspectionDate, inspectorName, inspectorDesignation: designation, referenceNumber: reference, remarks, results: mapped };
+    const acceptedTotal = mapped.reduce((sum, line) => sum + line.acceptedQuantity, 0);
+    const rejectedTotal = mapped.reduce((sum, line) => sum + line.rejectedQuantity, 0);
+    requestConfirmation({
+      title: "Save the returned inspection results?",
+      message: `You are about to record the official inspection results for ${receipt.refNo}: ${acceptedTotal} accepted and ${rejectedTotal} rejected unit(s). Please verify these figures against the signed Inspection Department document.`,
+      confirmLabel: "Yes, save inspection results",
+    }, () => onSubmit(input));
   }
   return (
     <ModalShell title={`Record inspection · ${receipt.refNo}`} subtitle="Enter the Inspection Department's paper-based inspection result. Every delivered unit must be classified as accepted or rejected." onClose={onClose} wide>
@@ -1401,6 +1585,7 @@ function InspectionModal({ receipt, isPending, serverError, onClose, onSubmit }:
         {localError && <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs text-critical-text">{localError}</p>}
         {serverError && <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs text-critical-text">{serverError}</p>}
         <div className="flex justify-end gap-2 border-t border-border-soft pt-3"><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="dark" disabled={isPending} onClick={submit}>{isPending ? "Saving inspection..." : "Save inspection results"}</Button></div>
+        {confirmationDialog}
       </div>
     </ModalShell>
   );
@@ -1412,21 +1597,23 @@ function WaiverModal({ item, isPending, onClose, onSubmit }: {
   onClose: () => void;
   onSubmit: (quantity: number, reason: string) => void;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const max = Math.max(0, item.orderedQuantity - item.acceptedQuantity - item.waivedQuantity);
   const [quantity, setQuantity] = useState(String(max));
   const [reason, setReason] = useState("");
   const [localError, setLocalError] = useState("");
   return <ModalShell title="Waive outstanding quantity" subtitle="A waiver closes the supplier's obligation for this quantity. It does not count as delivered or accepted stock." onClose={onClose}>
-    <div className="flex flex-col gap-3"><div className="rounded-lg bg-background p-3"><p className="text-xs font-bold text-foreground">{item.itemName}</p><p className="mt-1 text-[10.5px] text-muted">Ordered {item.orderedQuantity} · Accepted {item.acceptedQuantity} · Previously waived {item.waivedQuantity}</p><p className="mt-1 text-xs font-bold text-foreground">Maximum waiver: {max} {item.unit}</p></div><Field label="Quantity to waive *"><input className="input" type="number" min="1" max={max} step="1" value={quantity} onChange={(event) => setQuantity(event.target.value)}/></Field><Field label="Reason for waiver *"><textarea className="input min-h-24 resize-y" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Explain why the supplier's remaining obligation is being waived."/></Field>{localError && <p role="alert" className="text-xs text-critical-text">{localError}</p>}<div className="flex justify-end gap-2 border-t border-border-soft pt-3"><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="dark" disabled={isPending} onClick={() => { const qty = Number(quantity); if (!Number.isInteger(qty) || qty <= 0 || qty > max) return setLocalError(`Enter a whole number between 1 and ${max}.`); if (!reason.trim()) return setLocalError("A reason is required."); onSubmit(qty, reason); }}>{isPending ? "Saving..." : "Record official waiver"}</Button></div></div>
+    <div className="flex flex-col gap-3"><div className="rounded-lg bg-background p-3"><p className="text-xs font-bold text-foreground">{item.itemName}</p><p className="mt-1 text-[10.5px] text-muted">Ordered {item.orderedQuantity} · Accepted {item.acceptedQuantity} · Previously waived {item.waivedQuantity}</p><p className="mt-1 text-xs font-bold text-foreground">Maximum waiver: {max} {item.unit}</p></div><Field label="Quantity to waive *"><input className="input" type="number" min="1" max={max} step="1" value={quantity} onChange={(event) => setQuantity(event.target.value)}/></Field><Field label="Reason for waiver *"><textarea className="input min-h-24 resize-y" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Explain why the supplier's remaining obligation is being waived."/></Field>{localError && <p role="alert" className="text-xs text-critical-text">{localError}</p>}<div className="flex justify-end gap-2 border-t border-border-soft pt-3"><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="dark" disabled={isPending} onClick={() => { const qty = Number(quantity); if (!Number.isInteger(qty) || qty <= 0 || qty > max) return setLocalError(`Enter a whole number between 1 and ${max}.`); if (!reason.trim()) return setLocalError("A reason is required."); requestConfirmation({ title: "Confirm official quantity waiver?", message: `You are about to waive ${qty} ${item.unit} of ${item.itemName}. This closes the supplier's obligation for that quantity, but it will NOT be counted as delivered, accepted, or added to inventory.`, confirmLabel: "Yes, record waiver", tone: "danger" }, () => onSubmit(qty, reason)); }}>{isPending ? "Saving..." : "Record official waiver"}</Button></div>{confirmationDialog}</div>
   </ModalShell>;
 }
 
 function ReasonModal({ title, subtitle, confirmLabel, isPending, onClose, onSubmit }: {
   title: string; subtitle: string; confirmLabel: string; isPending: boolean; onClose: () => void; onSubmit: (reason: string) => void;
 }) {
+  const { requestConfirmation, confirmationDialog } = useActionConfirmation();
   const [reason, setReason] = useState("");
   const [localError, setLocalError] = useState("");
-  return <ModalShell title={title} subtitle={subtitle} onClose={onClose}><div className="flex flex-col gap-3"><Field label="Reason *"><textarea className="input min-h-24 resize-y" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Enter a clear reason. This will be recorded in the audit trail."/></Field>{localError && <p role="alert" className="text-xs text-critical-text">{localError}</p>}<div className="flex justify-end gap-2 border-t border-border-soft pt-3"><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="dark" disabled={isPending} onClick={() => { if (!reason.trim()) return setLocalError("A reason is required."); onSubmit(reason); }}>{isPending ? "Processing..." : confirmLabel}</Button></div></div></ModalShell>;
+  return <ModalShell title={title} subtitle={subtitle} onClose={onClose}><div className="flex flex-col gap-3"><Field label="Reason *"><textarea className="input min-h-24 resize-y" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Enter a clear reason. This will be recorded in the audit trail."/></Field>{localError && <p role="alert" className="text-xs text-critical-text">{localError}</p>}<div className="flex justify-end gap-2 border-t border-border-soft pt-3"><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="dark" disabled={isPending} onClick={() => { if (!reason.trim()) return setLocalError("A reason is required."); requestConfirmation({ title: `Confirm: ${confirmLabel}?`, message: `You are about to ${confirmLabel.toLowerCase()}. The reason you entered will be saved in the audit trail. This action may affect the Purchase Order or inventory record. Are you sure you want to continue?`, confirmLabel: `Yes, ${confirmLabel.toLowerCase()}`, tone: "danger" }, () => onSubmit(reason)); }}>{isPending ? "Processing..." : confirmLabel}</Button></div>{confirmationDialog}</div></ModalShell>;
 }
 
 function Info({ label, value }: { label: string; value: string }) {

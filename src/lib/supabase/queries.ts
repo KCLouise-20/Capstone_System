@@ -1014,6 +1014,7 @@ interface ReleaseRow {
   release_items:
     | {
         quantity: number;
+        requested_quantity: number | null;
         items: { item_name: string; stock_quantity: number; reorder_level: number; unit?: string } | null;
       }[]
     | null;
@@ -1039,19 +1040,38 @@ export async function getRisRecords(): Promise<RisRecord[]> {
     data: { user },
   } = await supabase.auth.getUser();
 
-  const [{ data }, { data: linkedSources }, { data: consolidatedRows }] = await Promise.all([
+  const [
+    { data, error: recordsError },
+    { data: linkedSources, error: linkedSourcesError },
+    { data: consolidatedRows, error: consolidatedRowsError },
+  ] = await Promise.all([
     supabase
-    .from("releases")
-    .select(
-      "release_id, ris_number, department, release_date, status, scio, purpose, remarks, requested_by_name, requested_by_designation, approved_by_name, approved_by_designation, approved_at, released_at, rejected_at, released_by_name, released_by_designation, release_items(quantity, items(item_name, stock_quantity, reorder_level)), requester:requested_by(full_name, roles(name)), approver:approved_by(full_name, roles(name))",
-    )
-    .not("ris_number", "like", "REQ-%")
-    .or(`status.neq.draft${user ? `,requested_by.eq.${user.id}` : ""}`)
-    .order("created_at", { ascending: false })
+      .from("releases")
+      .select(
+        "release_id, ris_number, department, release_date, status, scio, purpose, remarks, requested_by_name, requested_by_designation, approved_by_name, approved_by_designation, approved_at, released_at, rejected_at, released_by_name, released_by_designation, release_items(quantity, requested_quantity, items(item_name, stock_quantity, reorder_level)), requester:requested_by(full_name, roles(name)), approver:approved_by(full_name, roles(name))",
+      )
+      .not("ris_number", "like", "REQ-%")
+      .or(`status.neq.draft${user ? `,requested_by.eq.${user.id}` : ""}`)
+      .order("created_at", { ascending: false })
       .returns<ReleaseRow[]>(),
     supabase.from("department_request_sources").select("source_release_id").eq("is_active", true),
     supabase.from("department_consolidated_requests").select("consolidated_release_id"),
   ]);
+
+  // Never turn a database/schema/RLS failure into an apparently empty RIS page.
+  // In particular, this query requires release_items.requested_quantity, which
+  // is added by the Pending-stage allocation migration.
+  if (recordsError) {
+    throw new Error(
+      `Unable to load RIS records: ${recordsError.message}. Verify that the Pending RIS allocation migration has been applied, including release_items.requested_quantity.`,
+    );
+  }
+  if (linkedSourcesError) {
+    throw new Error(`Unable to load consolidated request links: ${linkedSourcesError.message}`);
+  }
+  if (consolidatedRowsError) {
+    throw new Error(`Unable to load consolidated RIS records: ${consolidatedRowsError.message}`);
+  }
 
   // The original faculty requests remain intact for traceability, but are
   // hidden from the Supply Officer's actionable RIS list once included in
@@ -1065,6 +1085,7 @@ export async function getRisRecords(): Promise<RisRecord[]> {
     const items: RisItemLine[] = (row.release_items ?? []).map((line) => ({
       itemName: line.items?.item_name ?? "—",
       qtyRequested: Number(line.quantity),
+      qtyOriginallyRequested: Number(line.requested_quantity ?? line.quantity),
       stockOnHand: Number(line.items?.stock_quantity ?? 0),
       lowStock: Number(line.items?.stock_quantity ?? 0) < Number(line.items?.reorder_level ?? 0),
     }));
@@ -1289,11 +1310,22 @@ export async function getDepartmentHeadData(): Promise<DepartmentHeadData> {
 
   const releaseById = new Map((releaseRows ?? []).map((row) => [row.release_id, row]));
   const distributedBySourceLine = new Map<number, number>();
+  const distributedByItem = new Map<number, number>();
+  const sourceItemIdByLine = new Map<number, number>();
+  for (const release of releaseRows ?? []) {
+    for (const line of release.release_items ?? []) {
+      sourceItemIdByLine.set(line.release_item_id, line.item_id);
+    }
+  }
   for (const row of distributionRows ?? []) {
     distributedBySourceLine.set(
       row.source_release_item_id,
       (distributedBySourceLine.get(row.source_release_item_id) ?? 0) + Number(row.quantity),
     );
+    const itemId = sourceItemIdByLine.get(row.source_release_item_id);
+    if (itemId !== undefined) {
+      distributedByItem.set(itemId, (distributedByItem.get(itemId) ?? 0) + Number(row.quantity));
+    }
   }
 
   const facultyRequests: DepartmentFacultyRequest[] = (pendingRows ?? [])
@@ -1318,12 +1350,17 @@ export async function getDepartmentHeadData(): Promise<DepartmentHeadData> {
     const release = releaseById.get(parent.consolidated_release_id);
     if (!release) return [];
     const requestSources = sources.filter((source) => source.consolidated_request_id === parent.id);
+    const approvedQuantityByItem = new Map(
+      (release.release_items ?? []).map((line) => [line.item_id, Number(line.quantity)]),
+    );
     const distributionLines = requestSources.flatMap((source) => {
       if (source.source_release_id === null) return [];
       const sourceRelease = releaseById.get(source.source_release_id);
       return (sourceRelease?.release_items ?? []).map((line) => {
         const qtyRequested = Number(line.quantity);
         const qtyDistributed = distributedBySourceLine.get(line.release_item_id) ?? 0;
+        const approvedForItem = approvedQuantityByItem.get(line.item_id) ?? 0;
+        const alreadyDistributedForItem = distributedByItem.get(line.item_id) ?? 0;
         return {
           sourceReleaseItemId: line.release_item_id,
           sourceRefNo: source.source_ris_number,
@@ -1333,6 +1370,7 @@ export async function getDepartmentHeadData(): Promise<DepartmentHeadData> {
           qtyRequested,
           qtyDistributed,
           qtyRemaining: Math.max(0, qtyRequested - qtyDistributed),
+          qtyAvailableForItem: Math.max(0, approvedForItem - alreadyDistributedForItem),
         };
       });
     });

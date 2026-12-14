@@ -16,7 +16,6 @@ import {
   saveRisRequestDraft,
   submitDraftRequest,
   deleteRelease,
-  approveRelease,
   rejectRelease,
   type MutationResult,
 } from "@/lib/supabase/mutations";
@@ -28,6 +27,7 @@ import type { SystemSettings } from "@/lib/supabase/queries";
 
 
 import {
+  approveRisWithAllocations,
   issueRis,
   recordRisPhysicalRelease,
   closeRisRemainingBalance,
@@ -149,6 +149,9 @@ export function ReleasesClient({
   const [actioningRisNo, setActioningRisNo] = useState<string | null>(null);
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
   const [selectedRisNos, setSelectedRisNos] = useState<string[]>([]);
+  const [approvalDialogRecords, setApprovalDialogRecords] = useState<RisWorkspaceRecord[] | null>(null);
+  const [approvalValues, setApprovalValues] = useState<Record<number, string>>({});
+  const [approvalError, setApprovalError] = useState("");
   const selectAllRef = useRef<HTMLInputElement>(null);
   const [fulfillmentDialog, setFulfillmentDialog] = useState<{
     record: RisWorkspaceRecord;
@@ -368,7 +371,7 @@ export function ReleasesClient({
   const selectedCount = selectedVisibleRecords.length;
   const allVisibleSelected =
     canBulkAct && filteredHistory.length > 0 && selectedCount === filteredHistory.length;
-  const bulkActionLabel = stage === "pending" ? "Approve Selected" : "Mark Selected as Issued";
+  const bulkActionLabel = stage === "pending" ? "Create RIS" : "Mark Selected as Issued";
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -389,18 +392,127 @@ export function ReleasesClient({
     setSelectedRisNos(checked ? filteredHistory.map((r) => r.risNo) : []);
   }
 
+  function openApprovalDialog(records: RisWorkspaceRecord[]) {
+    const pendingRecords = records.filter((record) => record.status === "Pending");
+    if (pendingRecords.length === 0) return;
+
+    const values: Record<number, string> = {};
+    for (const record of pendingRecords) {
+      for (const item of record.items) {
+        values[item.releaseItemId] = String(item.qtyOriginallyRequested ?? item.qtyRequested);
+      }
+    }
+
+    setApprovalValues(values);
+    setApprovalError("");
+    setApprovalDialogRecords(pendingRecords);
+  }
+
+  function updateApprovalQuantity(releaseItemId: number, value: string) {
+    if (!/^\d*$/.test(value)) return;
+    setApprovalValues((current) => ({ ...current, [releaseItemId]: value }));
+    setApprovalError("");
+  }
+
+  function getApprovalValidationError(records: RisWorkspaceRecord[], values: Record<number, string>): string {
+    const totalsByItem = new Map<number, { itemName: string; unit: string; available: number; proposed: number }>();
+
+    for (const record of records) {
+      let totalForRis = 0;
+      for (const item of record.items) {
+        const requested = item.qtyOriginallyRequested ?? item.qtyRequested;
+        const raw = values[item.releaseItemId] ?? String(requested);
+        if (!/^\d+$/.test(raw)) {
+          return `Enter a whole-number quantity to provide for ${item.itemName} in ${record.risNo}.`;
+        }
+        const quantity = Number(raw);
+        if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > requested) {
+          return `The quantity to provide for ${item.itemName} in ${record.risNo} must be between 0 and ${requested}.`;
+        }
+        totalForRis += quantity;
+
+        const existing = totalsByItem.get(item.itemId);
+        if (existing) {
+          existing.proposed += quantity;
+          existing.available = Math.max(existing.available, item.stockOnHand);
+        } else {
+          totalsByItem.set(item.itemId, {
+            itemName: item.itemName,
+            unit: item.unit ?? "unit(s)",
+            available: item.stockOnHand,
+            proposed: quantity,
+          });
+        }
+      }
+      if (totalForRis <= 0) {
+        return `${record.risNo} must have at least one item with a quantity greater than zero. Reject the request if no items can be supplied.`;
+      }
+    }
+
+    for (const item of totalsByItem.values()) {
+      if (item.proposed > item.available) {
+        return `The selected requests allocate ${item.proposed} ${item.unit} of ${item.itemName}, but only ${item.available} ${item.unit} are available. Reduce the quantity.`;
+      }
+    }
+    return "";
+  }
+
+  function submitApprovalDialog() {
+    if (!approvalDialogRecords || isActing) return;
+    const validationError = getApprovalValidationError(approvalDialogRecords, approvalValues);
+    if (validationError) {
+      setApprovalError(validationError);
+      return;
+    }
+
+    const payload = approvalDialogRecords.map((record) => ({
+      risNumber: record.risNo,
+      items: record.items.map((item) => ({
+        releaseItemId: item.releaseItemId,
+        quantityToProvide: Number(approvalValues[item.releaseItemId] ?? 0),
+      })),
+    }));
+
+    setApprovalError("");
+    setNotice("");
+    setActioningRisNo("BULK");
+    startActionTransition(async () => {
+      try {
+        const result = await approveRisWithAllocations(payload);
+        if (result.error) {
+          setApprovalError(result.error);
+          return;
+        }
+
+        const approvedCount = result.data?.approvedCount ?? payload.length;
+        setApprovalDialogRecords(null);
+        setSelectedRisNos([]);
+        setActionErrors((current) => {
+          const next = { ...current };
+          for (const record of approvalDialogRecords) delete next[record.risNo];
+          return next;
+        });
+        setNotice(`${approvedCount} RIS request(s) successfully created/approved. Existing RIS reference numbers were retained, and only the allocated quantities were reserved from available inventory.`);
+        router.refresh();
+      } catch (error) {
+        setApprovalError(error instanceof Error ? error.message : "Unable to create the RIS records.");
+      } finally {
+        setActioningRisNo(null);
+      }
+    });
+  }
+
   function runBulkAction() {
     const records = filteredHistory.filter((r) => selectedRisNos.includes(r.risNo));
     if (!canBulkAct || records.length === 0 || isActing) return;
 
-    if (stage !== "pending" && stage !== "approved") return;
+    if (stage === "pending") {
+      openApprovalDialog(records);
+      return;
+    }
+    if (stage !== "approved") return;
 
-    const confirmation =
-      stage === "pending"
-        ? `Approve ${records.length} selected RIS request(s)? Requested stock will be reserved for each successful approval.`
-        : `Mark ${records.length} selected RIS request(s) as issued? Confirm that the supplies have been prepared for every request.`;
-
-    if (!confirm(confirmation)) return;
+    if (!confirm(`Mark ${records.length} selected RIS request(s) as issued? Confirm that the supplies have been prepared for every request.`)) return;
 
     setNotice("");
     setActioningRisNo("BULK");
@@ -413,14 +525,7 @@ export function ReleasesClient({
       // and avoid overlapping stock/status updates.
       for (const record of records) {
         try {
-          let result: MutationResult;
-
-          if (stage === "pending") {
-            result = await approveRelease(record.risNo);
-          } else {
-            result = await issueRis(record.risNo);
-          }
-
+          const result = await issueRis(record.risNo);
           if (result.error) {
             failedRisNos.push(record.risNo);
             errors[record.risNo] = result.error;
@@ -443,8 +548,6 @@ export function ReleasesClient({
         return next;
       });
 
-      // Keep failed records selected so the user can review the row errors
-      // and retry only those records after resolving the issue.
       setSelectedRisNos(failedRisNos);
       setNotice(
         `${successCount} of ${records.length} selected RIS record(s) processed successfully.` +
@@ -667,11 +770,40 @@ export function ReleasesClient({
     openDocument(match, { verified: true });
   }
 
+  const approvalValidationMessage = approvalDialogRecords
+    ? getApprovalValidationError(approvalDialogRecords, approvalValues)
+    : "";
+  const approvalStockSummary = (() => {
+    if (!approvalDialogRecords) return [];
+    const summary = new Map<number, { itemName: string; unit: string; available: number; proposed: number }>();
+    for (const record of approvalDialogRecords) {
+      for (const item of record.items) {
+        const requested = item.qtyOriginallyRequested ?? item.qtyRequested;
+        const proposed = Number(approvalValues[item.releaseItemId] ?? requested);
+        const existing = summary.get(item.itemId);
+        if (existing) {
+          existing.proposed += Number.isSafeInteger(proposed) ? proposed : 0;
+          existing.available = Math.max(existing.available, item.stockOnHand);
+        } else {
+          summary.set(item.itemId, {
+            itemName: item.itemName,
+            unit: item.unit ?? "unit(s)",
+            available: item.stockOnHand,
+            proposed: Number.isSafeInteger(proposed) ? proposed : 0,
+          });
+        }
+      }
+    }
+    return Array.from(summary.entries())
+      .map(([itemId, item]) => ({ itemId, ...item }))
+      .sort((a, b) => a.itemName.localeCompare(b.itemName));
+  })();
+
   return (
     <>
     <div className="flex flex-col gap-4">
       <header className="no-print flex flex-wrap items-center justify-between gap-3">
-        <div><h1 className="text-xl font-extrabold tracking-tight text-foreground">Requisition and Issue Slip (RIS)</h1><p className="mt-1 text-xs text-muted">Review, approve, issue and release supplies to departments.</p></div>
+        <div><h1 className="text-xl font-extrabold tracking-tight text-foreground">Requisition and Issue Slip (RIS)</h1><p className="mt-1 text-xs text-muted">Review requests, allocate quantities, create RIS records, issue and release supplies to departments.</p></div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={() => setScanOpen(true)}><ScanLine size={15}/> Scan to Verify</Button>
           {canProcess && <Button onClick={() => { setViewingRis(null); setFormError(""); setShowNew(true); router.refresh(); }}><Plus size={15}/> New RIS</Button>}
@@ -1027,7 +1159,7 @@ export function ReleasesClient({
             </div>
           </div>
         )}
-        <p className="text-[11px] text-muted">{stage === "pending" ? "Review the request and its items before approving." : stage === "approved" ? "Approved quantities are already reserved from available stock. Mark as issued after preparing the supplies." : stage === "issue" ? "Record actual quantities physically handed over. Keep remaining quantities open for another handover, or formally close the balance with a reason." : stage === "release" ? "Completed handovers and RIS records formally closed with shortfall. Review the release history for item-level details." : "Submit unfinished drafts or review rejected requests."}</p>
+        <p className="text-[11px] text-muted">{stage === "pending" ? "Select pending requests, set the quantity the Supply Officer can provide for each item, then create the RIS." : stage === "approved" ? "Approved quantities are already reserved from available stock. Mark as issued after preparing the supplies." : stage === "issue" ? "Record actual quantities physically handed over. Keep remaining quantities open for another handover, or formally close the balance with a reason." : stage === "release" ? "Completed handovers and RIS records formally closed with shortfall. Review the release history for item-level details." : "Submit unfinished drafts or review rejected requests."}</p>
         <div className="overflow-x-auto rounded-lg border border-border-soft">
           <table className="w-full min-w-[920px] text-left text-xs">
             <thead className="bg-background text-[10px] uppercase tracking-wide text-muted">
@@ -1067,7 +1199,15 @@ export function ReleasesClient({
               <td className="px-3 py-3"><button type="button" onClick={() => openDocument(r)} className="font-bold text-foreground hover:underline">{r.risNo}</button>{r.isDepartmentConsolidated && <div className="mt-1 text-[10px] font-semibold text-navy-text">Department consolidated</div>}</td>
               <td className="px-3 py-3"><div className="font-semibold">{r.department}</div><div className="mt-1 text-[11px] text-muted">{r.requestedBy || "—"}</div></td>
               <td className="px-3 py-3 text-muted">{r.date || "—"}</td>
-              <td className="px-3 py-3"><span>{r.items.length} line(s)</span><div className="mt-1 text-muted">{r.items.reduce((sum, it) => sum + it.qtyRequested, 0)} total quantity</div></td>
+              <td className="px-3 py-3">
+                <span>{r.items.length} line(s)</span>
+                <div className="mt-1 text-muted">{r.items.reduce((sum, it) => sum + it.qtyRequested, 0)} total quantity</div>
+                {r.status !== "Pending" && r.items.some((it) => (it.qtyOriginallyRequested ?? it.qtyRequested) > it.qtyRequested) && (
+                  <div className="mt-1 text-[10px] font-medium text-muted">
+                    Approved {r.items.reduce((sum, it) => sum + it.qtyRequested, 0)} / Requested {r.items.reduce((sum, it) => sum + (it.qtyOriginallyRequested ?? it.qtyRequested), 0)}
+                  </div>
+                )}
+              </td>
               <td className="px-3 py-3">
                 {stageOf(r) === "issue" ? (
                   <Badge tone={r.risFulfillmentStatus === "partially_released" ? "gold" : "navy"}>
@@ -1090,7 +1230,7 @@ export function ReleasesClient({
               <td className="px-3 py-3"><div className="flex flex-wrap items-center gap-1.5">
                 <Button variant="outline" className="!h-8 !px-2 !text-[11px]" onClick={() => openDocument(r)}>View / Print</Button>
                 {r.status === "Draft" && canProcess && <><Button className="!h-8 !text-[11px]" disabled={isActing} onClick={() => runAction(r.risNo, () => submitDraftRequest(r.risNo), "pending")}>Submit</Button><Button variant="outline" disabled={isActing} className="!h-8 !text-[11px]" onClick={() => { if (confirm(`Delete draft ${r.risNo}?`)) runAction(r.risNo, () => deleteRelease(r.risNo)); }}><Trash2 size={13}/> Delete</Button></>}
-                {r.status === "Pending" && canApprove && <><Button className="!h-8 !text-[11px]" disabled={isActing} onClick={() => { if (confirm(`Approve ${r.risNo} and reserve the requested stock?`)) runAction(r.risNo, () => approveRelease(r.risNo), "approved"); }}>Approve</Button><Button variant="outline" className="!h-8 !text-[11px]" disabled={isActing} onClick={() => { const reason = prompt("Reason for rejection:"); if (reason?.trim()) runAction(r.risNo, () => rejectRelease(r.risNo, reason), "archive"); }}>Reject</Button></>}
+                {r.status === "Pending" && canApprove && <><Button className="!h-8 !text-[11px]" disabled={isActing} onClick={() => openApprovalDialog([r])}>Create RIS</Button><Button variant="outline" className="!h-8 !text-[11px]" disabled={isActing} onClick={() => { const reason = prompt("Reason for rejection:"); if (reason?.trim()) runAction(r.risNo, () => rejectRelease(r.risNo, reason), "archive"); }}>Reject</Button></>}
                 {stageOf(r) === "approved" && canProcess && <Button className="!h-8 !text-[11px]" disabled={isActing} onClick={() => { if (confirm(`Mark ${r.risNo} as issued? Confirm that all supplies have been prepared.`)) runAction(r.risNo, () => issueRis(r.risNo), "issue"); }}>Mark as Issued</Button>}
                 {stageOf(r) === "issue" && canProcess && <>
                   <Button className="!h-8 !text-[11px]" disabled={isActing || r.items.every((item) => item.qtyRemaining <= 0)} onClick={() => openFulfillmentDialog(r, "physical_release")}>Record Release</Button>
@@ -1104,6 +1244,108 @@ export function ReleasesClient({
         </div>
       </Card>
     </div>
+
+    <Modal
+      open={!!approvalDialogRecords}
+      onClose={() => { if (!isActing) setApprovalDialogRecords(null); }}
+      title="Create RIS — Set Supply Quantities"
+      widthClassName="max-w-5xl"
+    >
+      {approvalDialogRecords && (
+        <div className="flex flex-col gap-4">
+          <div className="rounded-lg border border-border-soft bg-background p-3">
+            <p className="text-xs font-semibold text-foreground">Set the quantity the Supply Officer can provide for each requested item.</p>
+            <p className="mt-1 text-[11px] leading-5 text-muted">The requested quantity is shown for reference. Only the quantity you enter will be approved and reserved from inventory. The original request quantity will remain saved for reference.</p>
+            <p className="mt-1 text-[11px] leading-5 text-muted">All selected requests are processed together. If one request fails validation or stock checking, none of the selected requests will be approved. The existing RIS reference numbers are retained; this does not create duplicate request records.</p>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-border-soft">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="bg-background text-[10px] uppercase tracking-wide text-muted">
+                <tr>
+                  <th className="px-3 py-2.5">Item</th>
+                  <th className="px-3 py-2.5 text-right">Requested</th>
+                  <th className="px-3 py-2.5 text-right">Available stock</th>
+                  <th className="w-40 px-3 py-2.5 text-right">Quantity to provide</th>
+                  <th className="px-3 py-2.5 text-right">Not approved</th>
+                </tr>
+              </thead>
+              {approvalDialogRecords.map((record) => (
+                <tbody key={record.risNo}>
+                  <tr className="border-t border-border-soft bg-slate-50">
+                    <td colSpan={5} className="px-3 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-foreground">{record.risNo}</span>
+                        <span className="text-[11px] text-muted">{record.department} · {record.requestedBy || "Requester not available"}</span>
+                      </div>
+                    </td>
+                  </tr>
+                  {record.items.map((item) => {
+                    const requested = item.qtyOriginallyRequested ?? item.qtyRequested;
+                    const rawValue = approvalValues[item.releaseItemId] ?? String(requested);
+                    const quantity = /^\d+$/.test(rawValue) ? Number(rawValue) : 0;
+                    const notApproved = Math.max(0, requested - quantity);
+                    return (
+                      <tr key={item.releaseItemId} className="border-t border-border-soft align-middle">
+                        <td className="px-3 py-3">
+                          <p className="font-semibold text-foreground">{item.itemName}</p>
+                          {item.unit && <p className="mt-0.5 text-[10px] text-muted">Unit: {item.unit}</p>}
+                        </td>
+                        <td className="px-3 py-3 text-right tabular-nums">{requested} {item.unit}</td>
+                        <td className="px-3 py-3 text-right tabular-nums">{item.stockOnHand} {item.unit}</td>
+                        <td className="px-3 py-3">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            value={rawValue}
+                            onChange={(event) => updateApprovalQuantity(item.releaseItemId, event.target.value)}
+                            className="input !h-9 !py-1.5 text-right tabular-nums"
+                            aria-label={`Quantity to provide for ${item.itemName} in ${record.risNo}`}
+                          />
+                          <p className="mt-1 text-right text-[10px] text-muted">Max: {requested} {item.unit}</p>
+                        </td>
+                        <td className="px-3 py-3 text-right tabular-nums">{notApproved} {item.unit}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              ))}
+            </table>
+          </div>
+
+          <div className="rounded-lg border border-border-soft p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold text-foreground">Combined stock allocation</p>
+              <p className="text-[10px] text-muted">Available stock is shared across all selected RIS requests.</p>
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {approvalStockSummary.map((item) => (
+                <div key={item.itemId} className="flex items-center justify-between gap-3 rounded-md bg-background px-3 py-2 text-[11px]">
+                  <span className="min-w-0 truncate font-medium text-foreground">{item.itemName}</span>
+                  <span className={`shrink-0 tabular-nums ${item.proposed > item.available ? "font-bold text-critical-text" : "text-muted"}`}>
+                    {item.proposed} / {item.available} {item.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {(approvalError || approvalValidationMessage) && (
+            <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs font-medium text-critical-text">
+              {approvalError || approvalValidationMessage}
+            </p>
+          )}
+
+          <ModalFooter>
+            <Button variant="outline" disabled={isActing} onClick={() => setApprovalDialogRecords(null)}>Cancel</Button>
+            <Button disabled={isActing || !!approvalValidationMessage} onClick={submitApprovalDialog}>
+              {isActing ? "Creating..." : `Create RIS (${approvalDialogRecords.length})`}
+            </Button>
+          </ModalFooter>
+        </div>
+      )}
+    </Modal>
 
     <Modal
       open={!!fulfillmentDialog}
@@ -1138,7 +1380,7 @@ export function ReleasesClient({
               <thead className="bg-background text-[10px] uppercase tracking-wide text-muted">
                 <tr>
                   <th className="px-3 py-2.5">Item</th>
-                  <th className="px-3 py-2.5 text-right">Requested</th>
+                  <th className="px-3 py-2.5 text-right">Approved quantity</th>
                   <th className="px-3 py-2.5 text-right">Previously released</th>
                   <th className="px-3 py-2.5 text-right">Remaining</th>
                   {fulfillmentDialog.mode === "physical_release" && <th className="px-3 py-2.5">Release now</th>}
@@ -1246,7 +1488,7 @@ export function ReleasesClient({
       {historyTarget && (
         <div className="flex flex-col gap-3">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-            <div className="rounded-lg border border-border-soft bg-background p-3"><p className="text-[10px] text-muted">Requested</p><p className="mt-1 text-lg font-extrabold">{historyTarget.items.reduce((sum, item) => sum + item.qtyRequested, 0)}</p></div>
+            <div className="rounded-lg border border-border-soft bg-background p-3"><p className="text-[10px] text-muted">Approved / reserved</p><p className="mt-1 text-lg font-extrabold">{historyTarget.items.reduce((sum, item) => sum + item.qtyRequested, 0)}</p></div>
             <div className="rounded-lg border border-border-soft bg-background p-3"><p className="text-[10px] text-muted">Physically released</p><p className="mt-1 text-lg font-extrabold">{historyTarget.items.reduce((sum, item) => sum + item.qtyReleased, 0)}</p></div>
             <div className="rounded-lg border border-border-soft bg-background p-3"><p className="text-[10px] text-muted">Closed shortfall</p><p className="mt-1 text-lg font-extrabold">{historyTarget.items.reduce((sum, item) => sum + item.qtyClosed, 0)}</p></div>
             <div className="rounded-lg border border-border-soft bg-background p-3"><p className="text-[10px] text-muted">Returned to stock</p><p className="mt-1 text-lg font-extrabold">{historyTarget.releaseEvents.reduce((sum, event) => sum + event.items.reduce((itemSum, item) => itemSum + item.quantityReturnedToStock, 0), 0)}</p></div>

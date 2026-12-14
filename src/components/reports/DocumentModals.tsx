@@ -89,7 +89,7 @@ export function PrintHeader({
   letterhead: DocumentLetterhead;
   title: string;
   subtitle?: string;
-  generatedOn: string;
+  generatedOn?: string;
 }) {
   const { institutionName, systemTitle, officeName, address, contactInfo } = letterhead;
   return (
@@ -122,9 +122,11 @@ export function PrintHeader({
           local dev server and browser always share one clock/timezone —
           the mismatch only manifests when they're genuinely different
           machines in different timezones, i.e. real deployed usage). */}
-      <div className="mt-1 text-[10px] text-[#71717a]" suppressHydrationWarning>
-        Generated on {generatedOn}
-      </div>
+      {generatedOn && (
+        <div className="mt-1 text-[10px] text-[#71717a]" suppressHydrationWarning>
+          Generated on {generatedOn}
+        </div>
+      )}
     </div>
   );
 }
@@ -247,7 +249,6 @@ function RisDocumentContent({
         letterhead={letterhead}
         title="Requisition and Issue Slip"
         subtitle={`RIS No. ${record.refNo}`}
-        generatedOn={now()}
       />
         <div className="mb-3 text-[11.5px]">
         <div className="grid grid-cols-2 gap-x-8 gap-y-0.5">
@@ -346,11 +347,12 @@ function RisDocumentContent({
             <div className="mt-6 grid grid-cols-4 border border-black text-[10.5px]">
         {[
           {
-    head: "Requested by:",
-    name: record.requestedBy,
-    designation: record.requestedByDesignation,
-    date: "",
-  },
+            head: "Requested by:",
+            // Preserve the original requester information on the RIS.
+            name: record.requestedBy,
+            designation: record.requestedByDesignation,
+            date: "",
+          },
   {
     head: "Approved by:",
     name: RIS_APPROVED_BY.name,
@@ -365,8 +367,10 @@ function RisDocumentContent({
   },
   {
     head: "Received by:",
-    name: record.receivedBy,
-    designation: record.receivedByDesignation,
+    // Leave this entire signature block blank for the Supply Officer
+    // to complete manually after the items are physically received.
+    name: "",
+    designation: "",
     date: "",
   },
         ].map((col) => (

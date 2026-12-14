@@ -45,6 +45,7 @@ type ReleaseItemRow = {
   release_item_id: number;
   item_id: number;
   quantity: number;
+  requested_quantity: number | null;
   items: { item_name: string; unit: string | null } | null;
 };
 
@@ -105,7 +106,7 @@ export async function getRisWorkspace(): Promise<RisWorkspaceRecord[]> {
   for (let i = 0; i < risNumbers.length; i += 100) {
     const { data, error } = await supabase
       .from("releases")
-      .select("release_id, ris_number, ris_fulfillment_status, release_items(release_item_id, item_id, quantity, items(item_name, unit))")
+      .select("release_id, ris_number, ris_fulfillment_status, release_items(release_item_id, item_id, quantity, requested_quantity, items(item_name, unit))")
       .in("ris_number", risNumbers.slice(i, i + 100))
       .returns<ReleaseMetaRow[]>();
     if (error) {
@@ -188,6 +189,7 @@ export async function getRisWorkspace(): Promise<RisWorkspaceRecord[]> {
       return {
         itemName: line.items?.item_name ?? baseLine?.itemName ?? "Unknown item",
         qtyRequested,
+        qtyOriginallyRequested: Number(line.requested_quantity ?? baseLine?.qtyOriginallyRequested ?? line.quantity),
         stockOnHand: baseLine?.stockOnHand ?? 0,
         lowStock: baseLine?.lowStock ?? false,
         releaseItemId: line.release_item_id,

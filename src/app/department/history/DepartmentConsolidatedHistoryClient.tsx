@@ -18,10 +18,10 @@ const sortOptions = ["Newest first", "Oldest first", "Reference A–Z", "Referen
 type DistributionState = "Not Started" | "Partially Distributed" | "Fully Distributed";
 
 function getDistributionState(request: DepartmentConsolidatedRequest): DistributionState {
-  const requested = request.distributionLines.reduce((sum, line) => sum + line.qtyRequested, 0);
+  const approved = request.items.reduce((sum, item) => sum + item.qty, 0);
   const distributed = request.distributionLines.reduce((sum, line) => sum + line.qtyDistributed, 0);
-  if (requested <= 0 || distributed <= 0) return "Not Started";
-  if (distributed >= requested) return "Fully Distributed";
+  if (approved <= 0 || distributed <= 0) return "Not Started";
+  if (distributed >= approved) return "Fully Distributed";
   return "Partially Distributed";
 }
 
@@ -208,9 +208,8 @@ function ConsolidatedRequestCard({
   actingLineId: number | null;
   onDistribute: (lineId: number, remaining: number) => void;
 }) {
-  const totalRemaining = request.distributionLines.reduce((sum, line) => sum + line.qtyRemaining, 0);
-  const totalRequested = request.distributionLines.reduce((sum, line) => sum + line.qtyRequested, 0);
-  const totalDistributed = totalRequested - totalRemaining;
+  const totalApproved = request.items.reduce((sum, item) => sum + item.qty, 0);
+  const totalDistributed = request.distributionLines.reduce((sum, line) => sum + line.qtyDistributed, 0);
   const distributionState = getDistributionState(request);
 
   return (
@@ -244,7 +243,7 @@ function ConsolidatedRequestCard({
 
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-[12px]">
-          <thead><tr>{["Consolidated item", "Quantity", "Unit"].map((heading) => <th key={heading} className="border-b border-border px-3 pb-2 text-left text-[10px] font-bold uppercase tracking-wider text-muted-2 first:pl-0">{heading}</th>)}</tr></thead>
+          <thead><tr>{["Consolidated item", request.status === "Approved" || request.status === "Released" ? "Approved quantity" : "Requested quantity", "Unit"].map((heading) => <th key={heading} className="border-b border-border px-3 pb-2 text-left text-[10px] font-bold uppercase tracking-wider text-muted-2 first:pl-0">{heading}</th>)}</tr></thead>
           <tbody>
             {request.items.map((item, index) => (
               <tr key={`${item.itemName}-${index}`}>
@@ -265,38 +264,46 @@ function ConsolidatedRequestCard({
         <div className="flex flex-col gap-2 border-t border-border-soft pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12.5px] font-bold">Faculty Distribution</span>
-            <Badge tone={distributionState === "Fully Distributed" ? "ok" : distributionState === "Partially Distributed" ? "gold" : "navy"}>{totalDistributed} / {totalRequested} distributed</Badge>
+            <Badge tone={distributionState === "Fully Distributed" ? "ok" : distributionState === "Partially Distributed" ? "gold" : "navy"}>{totalDistributed} / {totalApproved} approved units distributed</Badge>
           </div>
-          {request.distributionLines.map((line) => (
-            <div key={line.sourceReleaseItemId} className="flex flex-col gap-2 rounded-lg border border-border-soft p-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-[12.5px] font-semibold">{line.itemName} · {line.sourceRefNo}</span>
-                <span className="text-[11px] text-muted-2">{line.requestedBy} · Requested {line.qtyRequested} {line.unit} · Distributed {line.qtyDistributed} · Remaining {line.qtyRemaining}</span>
-              </div>
-              {line.qtyRemaining > 0 ? (
-                <div className="flex shrink-0 items-center gap-2">
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    value={distributionInputs[line.sourceReleaseItemId] ?? ""}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      if (value === "" || /^\d+$/.test(value)) {
-                        setDistributionInputs((previous) => ({ ...previous, [line.sourceReleaseItemId]: value }));
-                      }
-                    }}
-                    aria-label={`Whole-number distribution quantity for ${line.itemName} to ${line.requestedBy}`}
-                    placeholder={`Max ${line.qtyRemaining}`}
-                    className="input w-28"
-                  />
-                  <Button variant="outline" onClick={() => onDistribute(line.sourceReleaseItemId, line.qtyRemaining)} disabled={isPending}>
-                    {actingLineId === line.sourceReleaseItemId ? "Saving..." : "Record"}
-                  </Button>
+          {request.distributionLines.map((line) => {
+            const maxDistributable = Math.min(line.qtyRemaining, line.qtyAvailableForItem);
+            return (
+              <div key={line.sourceReleaseItemId} className="flex flex-col gap-2 rounded-lg border border-border-soft p-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-[12.5px] font-semibold">{line.itemName} · {line.sourceRefNo}</span>
+                  <span className="text-[11px] text-muted-2">{line.requestedBy} · Requested {line.qtyRequested} {line.unit} · Distributed {line.qtyDistributed} · Request balance {line.qtyRemaining}</span>
+                  <span className="text-[10px] text-muted-2">Approved stock still available for this item: {line.qtyAvailableForItem} {line.unit}</span>
                 </div>
-              ) : <Badge tone="ok">Complete</Badge>}
-            </div>
-          ))}
+                {line.qtyRemaining <= 0 ? (
+                  <Badge tone="ok">Request complete</Badge>
+                ) : maxDistributable > 0 ? (
+                  <div className="flex shrink-0 items-center gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={distributionInputs[line.sourceReleaseItemId] ?? ""}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (value === "" || /^\d+$/.test(value)) {
+                          setDistributionInputs((previous) => ({ ...previous, [line.sourceReleaseItemId]: value }));
+                        }
+                      }}
+                      aria-label={`Whole-number distribution quantity for ${line.itemName} to ${line.requestedBy}`}
+                      placeholder={`Max ${maxDistributable}`}
+                      className="input w-28"
+                    />
+                    <Button variant="outline" onClick={() => onDistribute(line.sourceReleaseItemId, maxDistributable)} disabled={isPending}>
+                      {actingLineId === line.sourceReleaseItemId ? "Saving..." : "Record"}
+                    </Button>
+                  </div>
+                ) : (
+                  <Badge tone="gold">No approved stock remaining</Badge>
+                )}
+              </div>
+            );
+          })}
           {request.distributionLines.length === 0 && <p className="text-xs text-muted-2">No faculty item lines were found for this consolidated request.</p>}
         </div>
       )}

@@ -42,7 +42,10 @@ export interface DeliveryRecord {
 
 export interface RisItemLine {
   itemName: string;
+  /** Quantity currently recorded on the official RIS (after Supply Officer allocation, this is the approved quantity). */
   qtyRequested: number;
+  /** Original quantity requested by the department/requester, preserved when the Supply Officer allocates a smaller amount. */
+  qtyOriginallyRequested?: number;
   stockOnHand: number;
   lowStock: boolean;
 }
@@ -140,6 +143,8 @@ export interface DepartmentDistributionLine {
   qtyRequested: number;
   qtyDistributed: number;
   qtyRemaining: number;
+  /** Remaining quantity approved by the Supply Officer for this item across the consolidated RIS. */
+  qtyAvailableForItem: number;
 }
 
 export interface DepartmentConsolidatedRequest {
