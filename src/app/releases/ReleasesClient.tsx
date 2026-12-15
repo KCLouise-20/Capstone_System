@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Plus, Minus, Trash2, Download, ScanLine, QrCode, Clock, ClipboardCheck, Package, CheckCircle2, Search, History } from "lucide-react";
+import { Plus, Minus, Trash2, Download, ScanLine, QrCode, Clock, ClipboardCheck, Package, CheckCircle2, Search, History, Printer } from "lucide-react";
 import { Card } from "@/components/ui/Card";
 import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Modal, ModalFooter } from "@/components/ui/Modal";
@@ -51,6 +51,46 @@ function stageOf(r: RisWorkspaceRecord): Stage {
 }
 function dateTime(value?: string) {
   return value ? new Date(value).toLocaleString("en-PH", { timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "short" }) : "—";
+}
+
+const RIS_MONTHS = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+type RisDateBasis = "needed" | "finalized";
+
+// Preserve calendar dates and convert timestamps using the campus timezone.
+function risCalendarDate(value?: string): string {
+  if (!value) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const parts = new Intl.DateTimeFormat("en-PH", {
+    timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(date);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function matchesRisPeriod(value: string | undefined, month: string, year: string) {
+  if (!month && !year) return true;
+  const date = risCalendarDate(value);
+  return Boolean(date) && (!year || date.slice(0, 4) === year) &&
+    (!month || date.slice(5, 7) === month);
+}
+
+function risRegisterStatus(record: RisWorkspaceRecord): string {
+  const stage = stageOf(record);
+  if (stage === "issue") return record.risFulfillmentStatus === "partially_released" ? "Partially Released" : "Issued";
+  if (stage === "release" && record.risFulfillmentStatus === "closed_with_shortfall") return "Closed with Shortfall";
+  return record.status;
+}
+
+function escapePrintText(value: unknown): string {
+  const entities: Record<string, string> = {
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  };
+  return String(value ?? "").replace(/[&<>"']/g, (char) => entities[char] ?? char);
 }
 
 interface DraftLine {
@@ -112,6 +152,10 @@ export function ReleasesClient({
   const [stage, setStage] = useState<Stage>("pending");
   const [search, setSearch] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
+  const [monthFilter, setMonthFilter] = useState("");
+  const [yearFilter, setYearFilter] = useState("");
+  const [dateBasis, setDateBasis] = useState<RisDateBasis>("needed");
+  const [printError, setPrintError] = useState("");
   const [showNew, setShowNew] = useState(false);
   const [notice, setNotice] = useState("");
   const [department, setDepartment] = useState(departmentNames[0] ?? "");
@@ -166,7 +210,7 @@ export function ReleasesClient({
   // search/filter results, so hidden records are never included by accident.
   useEffect(() => {
     setSelectedRisNos([]);
-  }, [stage, search, departmentFilter]);
+  }, [stage, search, departmentFilter, monthFilter, yearFilter, dateBasis]);
 
   function addLine(item: InventoryItem) {
     const rawQuantity = itemQtyDrafts[item.itemId] ?? "1";
@@ -321,9 +365,96 @@ export function ReleasesClient({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `ris-${stage}.csv`;
+    a.download = `ris-${stage}-${yearFilter || "all-years"}-${monthFilter || "all-months"}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  // Print a separate register, not the application or an individual RIS form.
+  // The source is the same filteredHistory used by the table and CSV export.
+  function printHistory() {
+    setPrintError("");
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      setPrintError("Allow pop-ups for this site, then click Print again.");
+      return;
+    }
+    printWindow.opener = null;
+    const esc = escapePrintText;
+    const stageLabel = stage === "archive" ? "Drafts & Rejected" : stages.find((s) => s.key === stage)?.label ?? stage;
+    const rows = filteredHistory.map((record) => {
+      const items = record.items.map((item) => {
+        const requested = item.qtyOriginallyRequested ?? item.qtyRequested;
+        const quantities = `Requested: ${requested}${record.status !== "Pending" && record.status !== "Draft" && record.status !== "Rejected" ? ` | Approved: ${item.qtyRequested}` : ""}${stageOf(record) === "issue" || stageOf(record) === "release" ? ` | Released: ${item.qtyReleased}${item.qtyClosed > 0 ? ` | Closed: ${item.qtyClosed}` : ""}` : ""}`;
+        return `<div class="item"><strong>${esc(item.itemName)}</strong>${item.unit ? ` (${esc(item.unit)})` : ""}<br>${esc(quantities)}</div>`;
+      }).join("");
+      return `<tr>
+        <td>${esc(record.risNo)}${record.isDepartmentConsolidated ? '<br><small>Department consolidated</small>' : ""}</td>
+        <td>${esc(record.department)}<br>${esc(record.requestedBy || "—")}</td>
+        <td>${esc(record.date || "—")}</td>
+        <td>${items || "—"}</td>
+        <td>${esc(risRegisterStatus(record))}</td>
+        <td>${esc(record.status === "Released" ? dateTime(record.releasedAt) : "—")}</td>
+      </tr>`;
+    }).join("");
+    const logoUrl = new URL("/ustp-logo.png", window.location.origin).href;
+    const doc = printWindow.document;
+    doc.open();
+    doc.write(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>RIS Register - ${esc(stageLabel)}</title>
+      <style>
+        @page { size: A4 landscape; margin: 12mm; }
+        * { box-sizing: border-box; }
+        body { font: 11pt Arial, sans-serif; color: #111; margin: 20px; }
+        .letterhead { display: flex; justify-content: center; align-items: center; gap: 12px; text-align: center; font-size: 10pt; }
+        .letterhead img { width: 54px; height: 54px; object-fit: contain; }
+        .letterhead strong { font-size: 12pt; text-transform: uppercase; }
+        h1 { text-align: center; font-size: 15pt; margin: 14px 0 8px; }
+        .meta { font-size: 10pt; line-height: 1.55; margin: 12px 0; overflow-wrap: anywhere; }
+        table { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 9pt; }
+        th, td { border: 1px solid #333; padding: 6px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+        th { background: #eee; } thead { display: table-header-group; }
+        tr { break-inside: avoid; page-break-inside: avoid; }
+        .item + .item { margin-top: 5px; padding-top: 5px; border-top: 1px dotted #888; }
+        .toolbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
+        .toolbar button { padding: 8px 16px; cursor: pointer; }
+        @media print { body { margin: 0; } .toolbar { display: none; } }
+      </style></head><body>
+      <div class="toolbar"><button id="print-register" type="button">Print / Save as PDF</button></div>
+      <div class="letterhead"><img src="${esc(logoUrl)}" alt="USTP logo" /><div>
+        <strong>${esc(letterhead.institutionName)}</strong><br>${esc(letterhead.systemTitle)}<br>${esc(letterhead.officeName)}
+        ${letterhead.address ? `<br>${esc(letterhead.address)}` : ""}${letterhead.contactInfo ? `<br>${esc(letterhead.contactInfo)}` : ""}
+      </div></div>
+      <h1>REQUISITION AND ISSUE SLIP REGISTER</h1>
+      <div class="meta"><strong>Stage:</strong> ${esc(stageLabel)}<br>
+        <strong>Period:</strong> ${esc(periodLabel)}${monthFilter || yearFilter ? ` (${esc(dateBasisLabel)})` : ""}<br>
+        <strong>Department:</strong> ${esc(departmentFilter || "All departments")}<br>
+        <strong>Search:</strong> ${esc(search.trim() || "All records")}<br>
+        <strong>Report date:</strong> ${esc(todayPh())} &nbsp; | &nbsp; <strong>Total records:</strong> ${filteredHistory.length}
+      </div>
+      <table><colgroup><col style="width:16%"><col style="width:19%"><col style="width:11%"><col style="width:30%"><col style="width:12%"><col style="width:12%"></colgroup>
+        <thead><tr><th>RIS Number</th><th>Department / Requester</th><th>Date Needed</th><th>Items / Quantities</th><th>Status</th><th>Finalized At</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6">No RIS records match the selected filters.</td></tr>'}</tbody>
+      </table></body></html>`);
+    doc.close();
+    const triggerPrint = () => {
+      if (!printWindow.closed) {
+        printWindow.focus();
+        printWindow.print();
+      }
+    };
+    doc.getElementById("print-register")?.addEventListener("click", triggerPrint);
+    // Wait for the logo before opening the print dialog. The preview button
+    // also allows printing again if the browser suppresses automatic printing.
+    const logo = doc.querySelector(".letterhead img") as HTMLImageElement | null;
+    if (logo && !logo.complete) {
+      let printed = false;
+      const ready = () => { if (!printed) { printed = true; triggerPrint(); } };
+      logo.addEventListener("load", ready, { once: true });
+      logo.addEventListener("error", ready, { once: true });
+      window.setTimeout(ready, 1500);
+    } else {
+      window.setTimeout(triggerPrint, 0);
+    }
   }
 
   function runAction(risNo: string, action: () => Promise<MutationResult>, nextStage?: Stage) {
@@ -354,9 +485,16 @@ export function ReleasesClient({
 
   const officerRisRecords = risRecords.filter((r) => !r.risNo.trim().toUpperCase().startsWith("REQ-"));
   const counts = Object.fromEntries([...stages.map((s) => s.key), "archive"].map((key) => [key, officerRisRecords.filter((r) => stageOf(r) === key).length]));
+  const yearOptions = Array.from(new Set([
+    today.slice(0, 4),
+    ...officerRisRecords.flatMap((r) => [risCalendarDate(r.date).slice(0, 4), risCalendarDate(r.releasedAt).slice(0, 4)]),
+  ].filter(Boolean))).sort((a, b) => b.localeCompare(a));
+  const periodLabel = `${monthFilter ? RIS_MONTHS[Number(monthFilter) - 1] : "All months"} · ${yearFilter || "All years"}`;
+  const dateBasisLabel = dateBasis === "finalized" ? "Finalized date" : "Date needed";
   const filteredHistory = officerRisRecords.filter((r) => {
     const term = search.trim().toLowerCase();
     return stageOf(r) === stage && (!departmentFilter || r.department === departmentFilter) &&
+      matchesRisPeriod(dateBasis === "finalized" ? (r.status === "Released" ? r.releasedAt : undefined) : r.date, monthFilter, yearFilter) &&
       (!term || [r.risNo, r.department, r.requestedBy ?? "", ...r.items.map((i) => i.itemName)].some((v) => v.toLowerCase().includes(term)));
   });
 
@@ -767,6 +905,9 @@ export function ReleasesClient({
     setStage(stageOf(match));
     setSearch("");
     setDepartmentFilter("");
+    setMonthFilter("");
+    setYearFilter("");
+    setDateBasis("needed");
     openDocument(match, { verified: true });
   }
 
@@ -1124,15 +1265,46 @@ export function ReleasesClient({
                   type: "select",
                   options: [{ value: "", label: "All departments" }, ...departmentNames.map((value) => ({ value, label: value }))],
                 },
+                {
+                  key: "month",
+                  label: "Month",
+                  type: "select",
+                  options: [{ value: "", label: "All months" }, ...RIS_MONTHS.map((label, index) => ({ value: String(index + 1).padStart(2, "0"), label }))],
+                },
+                {
+                  key: "year",
+                  label: "Year",
+                  type: "select",
+                  options: [{ value: "", label: "All years" }, ...yearOptions.map((value) => ({ value, label: value }))],
+                },
+                {
+                  key: "dateBasis",
+                  label: "Filter by date",
+                  type: "select",
+                  options: [{ value: "needed", label: "Date needed" }, { value: "finalized", label: "Finalized date (completed / closed RIS)" }],
+                },
               ]}
-              values={{ department: departmentFilter }}
-              defaults={{ department: "" }}
-              onApply={(next) => setDepartmentFilter(next.department)}
-              description="Show RIS records assigned to a specific department."
+              values={{ department: departmentFilter, month: monthFilter, year: yearFilter, dateBasis }}
+              defaults={{ department: "", month: "", year: "", dateBasis: "needed" }}
+              onApply={(next) => {
+                setDepartmentFilter(next.department ?? "");
+                setMonthFilter(next.month ?? "");
+                setYearFilter(next.year ?? "");
+                setDateBasis(next.dateBasis === "finalized" ? "finalized" : "needed");
+              }}
+              description="Filter by department, month and year. Finalized date refers to completed or closed RIS records, not individual partial handovers."
             />
+            <Button variant="outline" onClick={printHistory}><Printer size={14}/> Print</Button>
             <Button variant="outline" onClick={exportHistoryCsv}><Download size={14}/> Export</Button>
           </div>
         </div>
+        {(monthFilter || yearFilter) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-soft bg-background px-3 py-2 text-xs text-muted">
+            <span><strong>Period:</strong> {periodLabel} · {dateBasisLabel}</span>
+            <Button variant="ghost" className="!h-7 !text-[11px]" onClick={() => { setMonthFilter(""); setYearFilter(""); setDateBasis("needed"); }}>Clear period</Button>
+          </div>
+        )}
+        {printError && <p role="alert" className="rounded-lg border border-critical-border bg-critical-bg px-3 py-2 text-xs text-critical-text">{printError}</p>}
         {canBulkAct && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border-soft bg-background px-3 py-2">
             <p className="text-xs text-muted" aria-live="polite">
