@@ -550,16 +550,18 @@ export function RisDocumentModal({
   onClose,
   letterhead,
   scanVerified,
+  widthClassName,
 }: {
   record: RisDocumentRecord | null;
   onClose: () => void;
   letterhead: DocumentLetterhead;
   scanVerified?: boolean;
+  widthClassName?: string;
 }) {
   const qrUrl = useClaimSlipQr(record);
   return (
     <>
-      <Modal open={record !== null} onClose={onClose} title={record ? `RIS No. ${record.refNo}` : "RIS"} widthClassName="max-w-2xl">
+      <Modal open={record !== null} onClose={onClose} title={record ? `RIS No. ${record.refNo}` : "RIS"} widthClassName={widthClassName ?? "max-w-2xl"}>
         {record && (
           <div className="no-print flex flex-col gap-4">
             {scanVerified && <ScanVerifiedBanner status={record.status} />}

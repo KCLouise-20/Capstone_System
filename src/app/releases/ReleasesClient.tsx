@@ -19,7 +19,7 @@ import {
   rejectRelease,
   type MutationResult,
 } from "@/lib/supabase/mutations";
-import { RisDocumentPanel, type RisDocumentRecord } from "@/components/reports/DocumentModals";
+import { RisDocumentModal, type RisDocumentRecord } from "@/components/reports/DocumentModals";
 import { ItemPhoto } from "@/components/inventory/ItemPhoto";
 import type { InventoryItem, StockStatus } from "@/lib/types";
 import type { DocumentLetterhead } from "@/lib/letterhead";
@@ -954,10 +954,13 @@ export function ReleasesClient({
       <div className="no-print grid grid-cols-2 gap-3 lg:grid-cols-4">
         {stages.map(({key,label,description,icon: Icon}) => <button type="button" key={key} onClick={() => setStage(key)} aria-pressed={stage === key} className={`rounded-xl border bg-surface p-4 text-left transition-colors ${stage === key ? "border-navy-border ring-1 ring-navy-border" : "border-border-soft hover:bg-background"}`}><div className="flex items-center justify-between gap-2 text-xs font-semibold text-muted">{label}<Icon size={17}/></div><div className="my-2 text-2xl font-extrabold text-foreground">{counts[key]}</div><p className="text-[11px] text-muted-2">{description}</p></button>)}
       </div>
-      {viewingRis && <div className="mx-auto w-full max-w-5xl">
-        {risScanVerified && <p role="status" className="no-print mb-2 rounded-lg border border-border-soft bg-surface p-3 text-xs">QR matched a current RIS record. Verify the claimant and use the appropriate workflow action in the register below. A scan alone does not authorize release.</p>}
-        <RisDocumentPanel record={viewingRis} onClose={() => setViewingRis(null)} letterhead={letterhead}/>
-      </div>}
+      <RisDocumentModal
+        record={viewingRis}
+        onClose={() => setViewingRis(null)}
+        letterhead={letterhead}
+        scanVerified={risScanVerified}
+        widthClassName="max-w-4xl"
+      />
       <Modal
         open={showNew && canProcess}
         onClose={() => { if (!isPending && !isSavingDraft) setShowNew(false); }}
